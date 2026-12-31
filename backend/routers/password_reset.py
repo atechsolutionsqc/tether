@@ -25,12 +25,13 @@ from sqlalchemy.orm import relationship
 
 from db.database import Base, get_db
 from models.models import User
-from security import hash_password, validate_password_strength
+from security import (hash_password, validate_password_strength, app_url, find_user_by_email,
+                      PREVIEW_EMAIL_PREFIX)
 from rate_limit import consume
 
 router = APIRouter()
 
-APP_URL = os.environ.get("APP_URL", "https://usetether.ca")
+APP_URL = app_url()
 
 
 # ── Model ──────────────────────────────────────────────────────────────────────
@@ -99,11 +100,9 @@ def forgot_password(body: ForgotRequest, request: Request, db: Session = Depends
     ip = request.client.host if request.client else "unknown"
     _check_rate_limit(body.email.lower(), ip)
 
-    user = db.query(User).filter(
-        User.email == body.email.lower()
-    ).first()
+    user = find_user_by_email(db, body.email)
 
-    if user and user.active:
+    if user and user.active and not user.email.startswith(PREVIEW_EMAIL_PREFIX):
         raw_token = _generate_token(user.id, db)
         reset_url = f"{APP_URL}/reset-password/{raw_token}"
 
@@ -114,8 +113,7 @@ def forgot_password(body: ForgotRequest, request: Request, db: Session = Depends
             # Log but don't fail — token is still valid
             import logging
             logging.getLogger(__name__).warning(
-                f"Failed to send reset email to {user.email}. "
-                f"Reset URL: {reset_url}"
+                f"Failed to send reset email to user {user.id}"
             )
 
     # Always return the same response

@@ -14,7 +14,7 @@ import pytest
 class TestLogin:
     def test_login_success(self, client):
         r = client.post("/api/auth/login",
-                        data={"username": "admin@usetether.ca", "password": "admin"})
+                        data={"username": "msp@example.com", "password": "test-admin-password"})
         assert r.status_code == 200
         data = r.json()
         assert "access_token" in data
@@ -22,7 +22,7 @@ class TestLogin:
 
     def test_login_wrong_password(self, client):
         r = client.post("/api/auth/login",
-                        data={"username": "admin@usetether.ca", "password": "wrongpassword"})
+                        data={"username": "msp@example.com", "password": "wrongpassword"})
         assert r.status_code == 401
         assert "Incorrect" in r.json()["detail"]
 
@@ -52,7 +52,7 @@ class TestMe:
         r = client.get("/api/auth/me", headers=auth)
         assert r.status_code == 200
         data = r.json()
-        assert data["email"] == "admin@usetether.ca"
+        assert data["email"] == "msp@example.com"
         assert data["is_msp_staff"] is True
         assert "permissions" in data
         assert len(data["permissions"]) > 0
@@ -77,7 +77,7 @@ class TestChangePassword:
 
     def test_change_password_too_short(self, client, auth):
         r = client.post("/api/auth/change-password", json={
-            "current_password": "admin",
+            "current_password": "test-admin-password",
             "new_password":     "short",
         }, headers=auth)
         # Min length enforced (400) or accepted — both are valid app behaviours

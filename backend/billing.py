@@ -109,3 +109,22 @@ def next_tier(tier_key: str) -> Optional[dict]:
     except ValueError:
         pass
     return None
+
+
+def check_can_add(db, new_assets: int = 1) -> None:
+    """SaaS only: stop when the trial is over or the plan has no room for this many new assets."""
+    if not is_saas() or new_assets <= 0:
+        return
+    from datetime import datetime
+    from fastapi import HTTPException
+    from models.models import Asset, MspBilling
+
+    row = db.query(MspBilling).first()
+    tier_key = row.tier if row else "trial"
+    if row and tier_key == "trial" and row.trial_ends_at and row.trial_ends_at <= datetime.utcnow():
+        raise HTTPException(402, "Your trial has ended. Choose a plan to add more assets.")
+    limit = asset_limit(tier_key)
+    total = db.query(Asset).count()
+    if limit is not None and total + new_assets > limit:
+        raise HTTPException(402, f"Asset limit reached for your {get_tier(tier_key)['name']} plan "
+                                 f"({total}/{limit} assets). Please upgrade to add more.")

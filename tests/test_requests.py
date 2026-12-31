@@ -175,7 +175,7 @@ class TestRequestEmailNotifications:
             assert r.status_code == 200
 
         # send_request_notification is called once per active MSP staff member.
-        # In tests there is at least one MSP admin (the seeded admin@usetether.ca).
+        # In tests there is at least one MSP admin (the seeded msp@example.com).
         assert mock_send.call_count >= 1
         # Every call must pass the correct tenant_name
         for call in mock_send.call_args_list:

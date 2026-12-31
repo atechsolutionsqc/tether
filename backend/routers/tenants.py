@@ -11,11 +11,9 @@ from models.models import (
     Role,
     Category,
     Location,
-    InviteToken,
-    AssetRequest,
-    AuditLog,
 )
 from schemas.schemas import TenantIn, TenantOut
+from db.cleanup import before_tenant_delete, remove_photo_files
 from security import get_current_user, CurrentUser, hash_password
 
 router = APIRouter()
@@ -93,12 +91,10 @@ def update_tenant(tid: int, body: TenantIn, request: Request,
     dup = db.query(Tenant).filter(Tenant.slug == slug, Tenant.id != tid).first()
     if dup:
         raise HTTPException(400, "Slug already in use")
-    t.name = body.name; t.slug = slug; t.logo_url = body.logo_url
-    t.accent_color = body.accent_color; t.currency = body.currency
-    t.email_from_name = body.email_from_name
-    t.email_from_address = body.email_from_address
-    t.email_logo_url = body.email_logo_url
-    t.email_accent_color = body.email_accent_color
+    # Only what was sent: this form does not have the e-mail branding fields.
+    for key, value in body.model_dump(exclude_unset=True, exclude={"slug"}).items():
+        setattr(t, key, value)
+    t.slug = slug
     db.commit()
     db.refresh(t)
     audit.log(db, "tenant.update", actor_id=cu.id, actor_email=cu.email,
@@ -117,27 +113,13 @@ def delete_tenant(tid: int, request: Request,
     if not t:
         raise HTTPException(404, "Tenant not found")
 
-    # Capture tenant-user ids before delete to preserve audit rows that reference
-    # users via actor_id (no cascading FK on audit_logs.actor_id).
-    tenant_user_ids = [uid for (uid,) in db.query(User.id).filter(User.tenant_id == tid).all()]
-    if tenant_user_ids:
-        db.query(AuditLog).filter(AuditLog.actor_id.in_(tenant_user_ids)).update(
-            {AuditLog.actor_id: None},
-            synchronize_session=False,
-        )
-
-    # Keep audit history but detach FK references to the tenant being deleted.
-    db.query(AuditLog).filter(AuditLog.tenant_id == tid).update(
-        {AuditLog.tenant_id: None},
-        synchronize_session=False,
-    )
-
-    # These tables reference tenants but are not attached to Tenant relationships.
-    db.query(InviteToken).filter(InviteToken.tenant_id == tid).delete(synchronize_session=False)
-    db.query(AssetRequest).filter(AssetRequest.tenant_id == tid).delete(synchronize_session=False)
+    # Everything that refers to this client or its records; the audit history stays.
+    files = before_tenant_delete(db, tid)
+    db.expire_all()
 
     slug, name = t.slug, t.name
     db.delete(t); db.commit()
+    remove_photo_files(files)
     audit.log(db, "tenant.delete", actor_id=cu.id, actor_email=cu.email,
               actor_name=cu.name, resource="tenant", resource_id=slug,
               detail=f"Deleted tenant {name}",
@@ -158,6 +140,9 @@ def list_domains(tid: int, db: Session = Depends(get_db),
 def add_domain(tid: int, domain: str, db: Session = Depends(get_db),
                cu: CurrentUser = Depends(get_current_user)):
     cu.require("tenants.manage")
+    if not db.query(Tenant).get(tid):
+        raise HTTPException(404, "Tenant not found")
+    domain = domain.strip().lower()
     if db.query(TenantDomain).filter(TenantDomain.domain == domain).first():
         raise HTTPException(400, "Domain already registered")
     d = TenantDomain(tenant_id=tid, domain=domain, verified=False)

@@ -40,7 +40,9 @@ class TestWebhookSettings:
         assert r.status_code == 200
         updated = client.get("/api/settings", headers=h).json()
         assert updated["webhook_url"] == "https://hooks.example.com/tether"
-        assert updated["webhook_secret"] == "supersecret123"
+        # the secret itself is never sent back
+        assert updated["webhook_secret"] == ""
+        assert updated["webhook_secret_set"] is True
 
     def test_clear_webhook_url(self, client, auth, tenant):
         h = _tenant_headers(auth, tenant)
@@ -57,38 +59,33 @@ class TestWebhookService:
         from webhook_service import fire
         tenant = MagicMock()
         tenant.webhook_url = None
-        assert fire(tenant, "asset.created", {"asset_tag": "TEST-001"}) is False
+        assert fire(tenant, "asset.created", {"asset_tag": "TEST-001"}) is None
 
     def test_fire_no_ops_when_tenant_is_none(self):
         from webhook_service import fire
-        assert fire(None, "asset.created", {}) is False
+        assert fire(None, "asset.created", {}) is None
 
     def test_fire_sends_signed_post(self):
         from webhook_service import fire
         secret = "mysecret"
         captured = []
 
-        def mock_urlopen(req, timeout=10):
-            captured.append(req)
-            resp = MagicMock()
-            resp.__enter__ = lambda s: s
-            resp.__exit__ = MagicMock(return_value=False)
-            resp.status = 200
-            return resp
+        def mock_post(url, body, headers):
+            captured.append((url, body, headers))
+            return 200
 
         tenant = MagicMock()
         tenant.webhook_url = "https://hooks.example.com/test"
         tenant.webhook_secret = secret
         tenant.slug = "testco"
 
-        with patch("urllib.request.urlopen", mock_urlopen):
-            result = fire(tenant, "asset.created", {"asset_tag": "T-001", "name": "Test"})
+        with patch("webhook_service._post", mock_post):
+            result = fire(tenant, "asset.created", {"asset_tag": "T-001", "name": "Test"}).result(10)
 
         assert result is True
         assert len(captured) == 1
-        req = captured[0]
-        body = req.data
-        sig_header = req.get_header("X-tether-signature")
+        _, body, headers = captured[0]
+        sig_header = headers.get("X-Tether-Signature")
         assert sig_header is not None
         expected = "sha256=" + hmac.new(secret.encode(), body, digestmod=hashlib.sha256).hexdigest()
         assert sig_header == expected
@@ -100,7 +97,7 @@ class TestWebhookService:
     def test_fire_graceful_on_http_error(self):
         from webhook_service import fire
 
-        def mock_urlopen(req, timeout=10):
+        def mock_post(url, body, headers):
             raise Exception("Connection refused")
 
         tenant = MagicMock()
@@ -108,8 +105,8 @@ class TestWebhookService:
         tenant.webhook_secret = None
         tenant.slug = "badco"
 
-        with patch("urllib.request.urlopen", mock_urlopen):
-            result = fire(tenant, "asset.created", {})
+        with patch("webhook_service._post", mock_post), patch("webhook_service.time.sleep"):
+            result = fire(tenant, "asset.created", {}).result(10)
 
         assert result is False
 

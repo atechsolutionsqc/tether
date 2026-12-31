@@ -15,7 +15,7 @@ Covers:
 class TestForgotPassword:
     def test_known_email_returns_200(self, client):
         r = client.post("/api/auth/forgot-password",
-                        json={"email": "admin@usetether.ca"})
+                        json={"email": "msp@example.com"})
         assert r.status_code == 200
         assert "message" in r.json()
 
@@ -48,7 +48,14 @@ class TestResetToken:
         from models.models import User
         from routers.password_reset import _generate_token
         db   = SessionLocal()
-        user = db.query(User).filter(User.email == "admin@usetether.ca").first()
+        user = db.query(User).filter(User.email == "reset-me@example.com").first()
+        if not user:        # own account: a reset ends every session of its user
+            from models.models import Role
+            from security import hash_password
+            user = User(name="Reset Me", email="reset-me@example.com", is_msp_staff=True,
+                        password_hash=hash_password("startpassword1"),
+                        role_id=db.query(Role).filter(Role.name == "msp_admin").first().id)
+            db.add(user); db.commit()
         raw  = _generate_token(user.id, db)
         db.close()
         return raw
@@ -76,15 +83,9 @@ class TestResetToken:
 
         # Login with new password
         r2 = client.post("/api/auth/login",
-                         data={"username": "admin@usetether.ca",
+                         data={"username": "reset-me@example.com",
                                "password": "resetpassword99"})
         assert r2.status_code == 200
-
-        # Restore original password so other tests aren't broken
-        client.post("/api/auth/reset-password", json={
-            "token":        self._get_raw_token(),
-            "new_password": "admin",
-        })
 
     def test_token_cannot_be_reused(self, client):
         raw = self._get_raw_token()
@@ -95,12 +96,6 @@ class TestResetToken:
             "token": raw, "new_password": "seconduse123"
         })
         assert r.status_code == 400
-
-        # Restore
-        client.post("/api/auth/reset-password", json={
-            "token":        self._get_raw_token(),
-            "new_password": "admin",
-        })
 
     def test_short_password_rejected(self, client):
         raw = self._get_raw_token()

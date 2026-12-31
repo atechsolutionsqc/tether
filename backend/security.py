@@ -16,14 +16,50 @@ if not SECRET_KEY:
         "SECRET_KEY environment variable is not set. "
         "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
     )
+if SECRET_KEY in ("please-change-this-to-a-long-random-string", "replace-with-a-long-random-string",
+                  "your-long-random-string"):
+    raise RuntimeError(
+        "SECRET_KEY is still the public example value, so anyone could sign in as any user. "
+        "Generate your own with: python -c \"import secrets; print(secrets.token_hex(32))\""
+    )
 ALGORITHM          = "HS256"
 TOKEN_EXPIRE_HOURS = 24 * 7
 BASE_DOMAIN        = os.environ.get("BASE_DOMAIN", "localhost")
 DEPLOYMENT_MODE    = os.environ.get("DEPLOYMENT_MODE", "selfhosted").lower()
-ENFORCE_TOKEN_PFP  = os.environ.get(
-    "ENFORCE_TOKEN_PFP",
-    "true" if DEPLOYMENT_MODE == "saas" else "false",
-).lower() == "true"
+# A session ends when the password changes. Can be switched off, but is on by default.
+ENFORCE_TOKEN_PFP  = os.environ.get("ENFORCE_TOKEN_PFP", "true").lower() == "true"
+
+# Permissions that reach over all clients. Only MSP staff can ever have them,
+# whatever role or per-user permission is stored.
+MSP_PERMISSIONS = {"tenants.manage", "tenants.promote", "msp.dashboard", "msp.impersonate"}
+
+# Hidden accounts for "Preview as client" (admin_router). They can never sign in.
+PREVIEW_EMAIL_PREFIX = "__preview@"
+
+
+def app_url() -> str:
+    """Address of this installation, for links in e-mails and invites.
+
+    Never taken from the request: the Host header is chosen by the visitor."""
+    url = os.environ.get("APP_URL", "").strip().rstrip("/")
+    if url:
+        return url
+    if BASE_DOMAIN.split(":")[0] in ("", "localhost", "127.0.0.1"):
+        return "http://localhost:8000"
+    return f"https://{BASE_DOMAIN}"
+
+
+def normalise_email(email: str) -> str:
+    return (email or "").strip().lower()
+
+
+def find_user_by_email(db: Session, email: str):
+    """Exact match first (older accounts can have capitals), then without looking at capitals."""
+    from sqlalchemy import func
+    from models.models import User
+    email = (email or "").strip()
+    return (db.query(User).filter(User.email == email).first()
+            or db.query(User).filter(func.lower(User.email) == email.lower()).order_by(User.id).first())
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login")
 
@@ -109,14 +145,17 @@ def decode_token(token: str) -> dict:
 def resolve_tenant_slug(request: Request) -> Optional[str]:
     """
     Extract tenant slug from subdomain.
-    acme.usetether.ca  → "acme"
+    acme.yourdomain.com  → "acme"
     acme.localhost      → "acme"
     localhost           → None  (MSP root)
+    192.168.1.20        → None  (opened by IP address: there are no subdomains)
     """
     host = request.headers.get("host", "").split(":")[0]  # strip port
     base = BASE_DOMAIN.split(":")[0]
 
-    if host == base or host in ("localhost", "127.0.0.1", "testclient", "testserver"):
+    if host == base or host in ("localhost", "testclient", "testserver"):
+        return None
+    if host.startswith("[") or re.fullmatch(r"[\d.]+", host):
         return None
     if host.endswith("." + base):
         return host[: -(len(base) + 1)]
@@ -142,6 +181,8 @@ class CurrentUser:
                 granted.add(ov.permission.key)
             else:
                 granted.discard(ov.permission.key)
+        if not user.is_msp_staff:
+            granted -= MSP_PERMISSIONS
         self._perms = granted
 
     def can(self, perm: str) -> bool:
@@ -156,6 +197,9 @@ def get_current_user(token: str = Depends(oauth2_scheme),
                      db: Session = Depends(get_db)) -> CurrentUser:
     from models.models import User
     payload = decode_token(token)
+    if payload.get("totp"):
+        # Only proves the password. The second step has not been done yet.
+        raise HTTPException(status_code=401, detail="Two-factor code required")
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="Invalid token")
@@ -187,7 +231,9 @@ def get_tenant_id(request: Request, db: Session = Depends(get_db),
             t_slug = request.query_params.get("tenant")
             if t_slug:
                 t = db.query(Tenant).filter(Tenant.slug == t_slug).first()
-                return t.id if t else None
+                if not t:
+                    raise HTTPException(status_code=404, detail="Client not found")
+                return t.id
             return None  # no scoping, sees everything
         else:
             # resolve slug or custom domain
@@ -200,4 +246,7 @@ def get_tenant_id(request: Request, db: Session = Depends(get_db),
             return t.tenant_id if hasattr(t, "tenant_id") else t.id
     else:
         # client user always scoped to their own tenant
+        if current_user.tenant_id is None:
+            # None would mean "all clients"
+            raise HTTPException(status_code=403, detail="This account is not linked to a client")
         return current_user.tenant_id

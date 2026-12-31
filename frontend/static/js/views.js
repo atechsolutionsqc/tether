@@ -29,7 +29,7 @@ function renderLogin() {
         <form id="login-form">
           <div class="field"><label>Email</label>
             <input name="email" type="email" autocomplete="username"
-              placeholder="${isTenant ? 'you@' + esc(b.slug||'yourcompany') + '.com' : 'admin@usetether.ca'}" required></div>
+              placeholder="${isTenant ? 'you@' + esc(b.slug||'yourcompany') + '.com' : 'you@yourdomain.com'}" required></div>
           <div class="field"><label>Password</label>
             <input name="password" type="password" autocomplete="current-password" required></div>
           <button class="btn btn-primary" style="width:100%;justify-content:center;padding:11px" type="submit">
@@ -72,7 +72,7 @@ function renderTotpChallenge(totpToken) {
             Verify
           </button>
           <div style="text-align:center;margin-top:12px">
-            <a href="#" style="font-size:13px;color:var(--text-muted)" onclick="renderLogin();return false">Back to login</a>
+            <a href="#" style="font-size:13px;color:var(--text-muted)" onclick="renderLogin()">Back to login</a>
           </div>
         </form>
       </div>
@@ -115,7 +115,7 @@ async function renderInviteAccept(token) {
 
   let inv;
   try {
-    inv = await (await fetch('/api/invites/validate/' + token)).json();
+    inv = await (await fetch('/api/invites/validate/' + encodeURIComponent(token))).json();
     if (!inv.email) throw new Error('Invalid invite');
   } catch (e) {
     app.innerHTML = `<div class="login-wrap"><div class="login-card">
@@ -164,11 +164,12 @@ async function renderInviteAccept(token) {
     const btn = e.target.querySelector('button');
     btn.disabled = true; btn.textContent = 'Creating account…';
     try {
-      await (await fetch('/api/invites/accept', {
+      const res = await fetch('/api/invites/accept', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token, name: f.get('name'), password: pw }),
-      })).json();
+      });
+      if (!res.ok) throw new Error(errorText((await res.json().catch(() => ({}))).detail) || 'Could not create the account');
       toast('Account created! Please sign in.');
       setTimeout(() => { window.location.href = '/'; }, 1200);
     } catch (err) { toast(err.message || 'Failed', 'err'); btn.disabled = false; btn.textContent = 'Create account'; }
@@ -271,7 +272,7 @@ function renderApp() {
     dashboard:  pageDashboard,
     clients:    pageClients,
     'msp-users':pageMspUsers,
-    billing:    pageBilling,
+    billing:    pageBillingStripe,
     system:     pageAdmin,
     assets:     pageAssets,
     asset:      pageAssetDetail,
@@ -344,18 +345,17 @@ async function renderClientPortal() {
 
 async function _portalLoad() {
   try {
-    const [assets, requests, empsResp] = await Promise.all([
-      api('/assets?limit=200'),
+    const [assets, requests, employees] = await Promise.all([
+      apiAll('/assets'),
       api('/requests'),
-      api('/employees'),
+      apiAll('/employees'),
     ]);
-    _portalAssets   = assets.items || assets;
+    _portalAssets   = assets;
     _portalRequests = requests;
-    const employees = empsResp.items ?? empsResp;
 
     // Find employee record matching the logged-in user's email
     const myEmail = (State.user?.email || '').toLowerCase();
-    const emp = employees.find(e => (e.email || '').toLowerCase() === myEmail);
+    const emp = myEmail && employees.find(e => (e.email || '').toLowerCase() === myEmail);
     _portalEmployeeId = emp?.id ?? null;
   } catch (e) {
     document.getElementById('portal-body').innerHTML =
@@ -384,11 +384,10 @@ function _portalRender() {
   if (_portalTab === 'overview')   body.innerHTML = _portalOverview();
   if (_portalTab === 'my-assets')  body.innerHTML = _portalMyAssets();
   if (_portalTab === 'requests')   body.innerHTML = _portalRequests_html();
-  _portalBindSearch();
 }
 
 function _myAssets() {
-  if (_portalEmployeeId === null) return _portalAssets;
+  if (_portalEmployeeId === null) return [];   // this user is not in the list of people
   return _portalAssets.filter(a => a.assigned_to_id === _portalEmployeeId);
 }
 
@@ -525,12 +524,6 @@ function _portalRequests_html() {
     </div>`;
 }
 
-function _portalBindSearch() {
-  // Re-attach search handler after re-render (tab switch clears DOM)
-  const inp = document.getElementById('portal-asset-search');
-  if (inp) inp.oninput = () => portalFilterAssets(inp.value);
-}
-
 function portalFilterAssets(q) {
   const term = q.toLowerCase();
   const tbody = document.getElementById('portal-asset-tbody');
@@ -625,6 +618,7 @@ async function pageDashboard() {
 }
 
 function renderMspDashboard(s) {
+  _drilldownOpen.clear();   // everything starts closed when the page is drawn again
   const page = document.getElementById('page');
   // Inject billing banner if needed (uses cached usage data)
   const us = _usageCache;
@@ -659,7 +653,7 @@ function renderMspDashboard(s) {
     </div>`;
 
   const rows = s.clients.map(c => `
-    <tr id="client-row-${c.id}" class="client-summary-row" style="cursor:pointer" onclick="_toggleClientDrilldown(${c.id}, '${esc(c.slug)}', '${esc(c.name)}', this)">
+    <tr id="client-row-${c.id}" class="client-summary-row" style="cursor:pointer" onclick="_toggleClientDrilldown(${c.id}, ${js(c.slug)}, ${js(c.name)})">
       <td>
         <span style="display:inline-flex;align-items:center;gap:6px">
           <span id="drill-chevron-${c.id}" style="font-size:11px;color:var(--text-muted);transition:transform .15s">▶</span>
@@ -669,12 +663,12 @@ function renderMspDashboard(s) {
       </td>
       <td>${c.total_assets}</td>
       <td>${c.deployed}</td>
-      <td>$${c.total_value.toLocaleString()}</td>
+      <td>${money(c.total_value, c.currency)}</td>
       <td>${c.expiring_warranties > 0
         ? `<span style="color:var(--amber);font-weight:600">${c.expiring_warranties} expiring</span>`
         : '<span class="muted">—</span>'}</td>
       <td onclick="event.stopPropagation()">
-        <button class="btn btn-ghost btn-sm" onclick="previewAsClient(${c.id},'${esc(c.slug)}')" title="Open in new tab as client">
+        <button class="btn btn-ghost btn-sm" onclick="previewAsClient(${c.id},${js(c.slug)})" title="Open in new tab as client">
           ${icon('arrowOut', 14)} Preview</button>
       </td>
     </tr>
@@ -689,7 +683,7 @@ function renderMspDashboard(s) {
     <div class="stat-grid">
       ${card('Total Clients', s.total_clients, 'layers', true)}
       ${card('Total Assets',  s.total_assets, 'box')}
-      ${card('Total Value',   '$' + s.total_value.toLocaleString(), 'dollar')}
+      ${card('Total Value',   moneyPerCurrency(s.value_by_currency), 'dollar')}
       ${card('Expiring Soon', s.expiring_soon, 'alert')}
     </div>
     <div class="panel">
@@ -730,11 +724,10 @@ async function _toggleClientDrilldown(tid, slug, name) {
 
   try {
     const d = await api(`/dashboard/client/${tid}`);
-    const fmt = v => `$${Number(v || 0).toLocaleString()}`;
     const expRows = (d.expiring_warranties || []).map(w =>
       `<div style="display:flex;justify-content:space-between;padding:4px 0;font-size:13px;border-bottom:1px solid var(--border)">
          <span><b>${esc(w.asset_tag)}</b> ${esc(w.name)}</span>
-         <span style="color:var(--amber)">${w.warranty_expiry}</span>
+         <span style="color:var(--amber)">${fmtDate(w.warranty_expiry)}</span>
        </div>`
     ).join('') || `<div style="font-size:13px;color:var(--text-muted);padding:4px 0">None expiring</div>`;
 
@@ -749,8 +742,8 @@ async function _toggleClientDrilldown(tid, slug, name) {
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
         <b style="font-size:15px">${esc(name)}</b>
         <div style="display:flex;gap:8px">
-          <button class="btn btn-ghost btn-sm" onclick="previewAsClient(${tid},'${esc(slug)}')">${icon('arrowOut',13)} Open as client</button>
-          <button class="btn btn-ghost btn-sm" onclick="jumpToClient('${esc(slug)}')">${icon('layers',13)} Switch to tenant</button>
+          <button class="btn btn-ghost btn-sm" onclick="previewAsClient(${tid},${js(slug)})">${icon('arrowOut',13)} Open as client</button>
+          <button class="btn btn-ghost btn-sm" onclick="jumpToClient(${js(slug)})">${icon('layers',13)} Switch to tenant</button>
         </div>
       </div>
       <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px">
@@ -758,7 +751,7 @@ async function _toggleClientDrilldown(tid, slug, name) {
           ['Total', d.total_assets, 'box'],
           ['Deployed', d.deployed, 'arrowOut'],
           ['Available', d.available, 'check'],
-          ['Value', fmt(d.total_value), 'dollar'],
+          ['Value', money(d.total_value, d.currency), 'dollar'],
         ].map(([label, val, ic]) => `
           <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px">
             <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">${label}</div>
@@ -872,12 +865,15 @@ function drawCharts(s) {
   } else stEl.parentElement.innerHTML = '<p class="muted">No assets yet.</p>';
 }
 
+// Addresses without subdomains (this computer, or an IP address) use ?tenant=<slug>.
+function _noSubdomains(h) { return h === 'localhost' || /^[\d.]+$/.test(h) || h.startsWith('['); }
+
 function jumpToClient(slug) {
   const h = location.hostname;
   const port = location.port ? ':' + location.port : '';
 
   // Localhost development: subdomains may not align with BASE_DOMAIN, so use tenant query scope.
-  if (h === 'localhost' || h === '127.0.0.1') {
+  if (_noSubdomains(h)) {
     window.location.href = `${location.protocol}//${h}${port}/?tenant=${encodeURIComponent(slug)}`;
     return;
   }
@@ -888,7 +884,7 @@ function jumpToClient(slug) {
 function backToMsp() {
   const h = location.hostname;
   const port = location.port ? ':' + location.port : '';
-  if (h === 'localhost' || h === '127.0.0.1') {
+  if (_noSubdomains(h)) {
     window.location.href = `${location.protocol}//${h}${port}/`;
     return;
   }
@@ -904,7 +900,7 @@ async function previewAsClient(tid, slug) {
     const h = location.hostname;
     const port = location.port ? ':' + location.port : '';
     let url;
-    if (h === 'localhost' || h === '127.0.0.1') {
+    if (_noSubdomains(h)) {
       url = `${location.protocol}//${h}${port}/?preview_token=${encodeURIComponent(data.token)}&tenant=${encodeURIComponent(slug)}`;
     } else {
       url = `//${slug}.${h}${port}/?preview_token=${encodeURIComponent(data.token)}`;
@@ -932,7 +928,7 @@ async function pageClients() {
 
   const rows = clients.map(c => `
     <tr>
-      <td><b class="client-link" onclick="jumpToClient('${esc(c.slug)}')">${esc(c.name)}</b></td>
+      <td><b class="client-link" onclick="jumpToClient(${js(c.slug)})">${esc(c.name)}</b></td>
       <td><span class="tag">${esc(c.slug)}</span></td>
       <td>${c.asset_count}</td>
       <td>${c.user_count}</td>
@@ -940,10 +936,10 @@ async function pageClients() {
       <td>
         <div style="display:flex;gap:6px">
           <button class="btn btn-ghost btn-sm" onclick="openClientForm(${c.id})">${icon('edit', 14)}</button>
-          <button class="btn btn-ghost btn-sm" onclick="openClientUsers(${c.id},'${esc(c.name)}')">${icon('users', 14)} Users</button>
-          <button class="btn btn-ghost btn-sm" onclick="openInviteForm(${c.id},'${esc(c.name)}')">${icon('plus', 14)} Invite</button>
-          <button class="btn btn-ghost btn-sm" title="Preview as client" onclick="previewAsClient(${c.id},'${esc(c.slug)}')">${icon('eye', 14)}</button>
-          <button class="btn btn-ghost btn-sm" onclick="jumpToClient('${esc(c.slug)}')">${icon('arrowOut', 14)}</button>
+          <button class="btn btn-ghost btn-sm" onclick="openClientUsers(${c.id},${js(c.name)})">${icon('users', 14)} Users</button>
+          <button class="btn btn-ghost btn-sm" onclick="openInviteForm(${c.id},${js(c.name)})">${icon('plus', 14)} Invite</button>
+          <button class="btn btn-ghost btn-sm" title="Preview as client" onclick="previewAsClient(${c.id},${js(c.slug)})">${icon('eye', 14)}</button>
+          <button class="btn btn-ghost btn-sm" onclick="jumpToClient(${js(c.slug)})">${icon('arrowOut', 14)}</button>
           <button class="btn btn-danger btn-sm" onclick="deleteClient(${c.id})">${icon('trash', 14)}</button>
         </div>
       </td>
@@ -965,8 +961,8 @@ function openClientForm(id = null) {
       <div class="field"><label>Company Name *</label>
         <input name="name" id="cf-name" placeholder="Acme Corp" required></div>
       <div class="field"><label>Slug *
-        <span style="font-weight:400;color:var(--text-muted)"> — becomes acme.usetether.ca</span></label>
-        <input name="slug" id="cf-slug" placeholder="acme" required pattern="[a-z0-9-]+"
+        <span style="font-weight:400;color:var(--text-muted)"> — becomes acme.yourdomain.com</span></label>
+        <input name="slug" id="cf-slug" placeholder="acme" required pattern="[a-z0-9\\-]+"
           title="Lowercase letters, numbers and hyphens only"></div>
       <div class="field-row">
         <div class="field"><label>Currency</label>
@@ -1029,6 +1025,7 @@ async function openOnboardingWizard(tenantId, tenantName, slug) {
   _wizard.tenantId = tenantId;
   _wizard.tenantName = tenantName;
   _wizard.slug = slug;
+  _wizard.inviteLink = null;
   _wizard.step = 1;
   _renderWizardStep();
 }
@@ -1045,8 +1042,6 @@ function _wizardHdr(step) {
 
 function _renderWizardStep() {
   const { tenantId, tenantName, slug, step } = _wizard;
-  const host = `${slug}.localhost`;
-  const headers = { ...State.token ? { 'Authorization': `Bearer ${State.token}` } : {}, host };
 
   if (step === 1) {
     openModal(`
@@ -1089,11 +1084,14 @@ function _renderWizardStep() {
           <div style="font-size:48px;margin-bottom:12px">🎉</div>
           <h3 style="font-family:var(--display);font-size:20px;margin-bottom:8px">${esc(tenantName)} is ready</h3>
           <p class="muted">You can now import assets, add employees, and configure settings from the client portal.</p>
+          ${_wizard.inviteLink ? `<p class="muted" style="margin:16px 0 6px">Invite link for the first user:</p>
+          <div style="background:var(--bg);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px;
+                      font-family:var(--mono);font-size:12px;word-break:break-all;user-select:all">${esc(_wizard.inviteLink)}</div>` : ''}
         </div>
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" onclick="closeModal();pageClients()">Back to Clients</button>
-        <button class="btn btn-primary" onclick="closeModal();previewAsClient(${tenantId})">Open Client Portal →</button>
+        <button class="btn btn-primary" onclick="closeModal();previewAsClient(${tenantId},${js(slug)})">Open Client Portal →</button>
       </div>`, 'wide');
   }
 }
@@ -1107,13 +1105,13 @@ async function _wizInvite() {
   try {
     let roles = []; try { roles = await api('/users/roles/all'); } catch (_) {}
     const clientAdmin = roles.find(r => r.name === 'client_admin');
-    if (clientAdmin) {
-      await api('/invites', { method: 'POST', json: {
-        email, role_id: clientAdmin.id, tenant_id: _wizard.tenantId
-      }});
-      toast(`Invite sent to ${email}`);
-    }
-  } catch (e) { toast(e.message, 'err'); }
+    if (!clientAdmin) throw new Error('The client administrator role was not found');
+    const inv = await api('/invites', { method: 'POST', json: {
+      email, role_id: clientAdmin.id, tenant_id: _wizard.tenantId
+    }});
+    _wizard.inviteLink = inv.invite_url;
+    toast(`Invite made for ${email}`);
+  } catch (e) { toast(e.message, 'err'); return; }
   _wizStep(2);
 }
 
@@ -1121,16 +1119,12 @@ async function _wizLoadCats() {
   const wrap = document.getElementById('wiz-cats-list');
   if (!wrap) return;
   try {
-    const catsResp = await fetch(`/api/categories`, { headers: {
-      'Authorization': `Bearer ${State.token}`,
-      'host': `${_wizard.slug}.localhost`,
-    }}).then(r => r.json());
-    const cats = catsResp.items ?? catsResp;
+    const cats = await apiAll(`/categories?tenant=${encodeURIComponent(_wizard.slug)}`);
     wrap.innerHTML = cats.length
       ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${cats.map(c =>
           `<span class="tag" style="padding:4px 8px;border-radius:6px;background:var(--bg)">${esc(c.name)}</span>`).join('')}</div>`
       : '<p class="muted" style="font-size:13px">No categories yet.</p>';
-  } catch (_) {}
+  } catch (e) { wrap.innerHTML = `<p style="color:var(--red);font-size:13px">${esc(e.message)}</p>`; }
 }
 
 async function _wizAddCat() {
@@ -1138,12 +1132,8 @@ async function _wizAddCat() {
   const icon_name = document.getElementById('wiz-cat-icon')?.value || 'box';
   if (!name) return;
   try {
-    await fetch('/api/categories', { method: 'POST',
-      headers: { 'Authorization': `Bearer ${State.token}`,
-                 'host': `${_wizard.slug}.localhost`,
-                 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, icon: icon_name }),
-    });
+    await api(`/categories?tenant=${encodeURIComponent(_wizard.slug)}`,
+      { method: 'POST', json: { name, icon: icon_name } });
     document.getElementById('wiz-cat-name').value = '';
     _wizLoadCats();
   } catch (e) { toast(e.message, 'err'); }
@@ -1189,7 +1179,7 @@ async function openInviteForm(tenantId, tenantName) {
         email: f.get('email'), name: f.get('name'), role_id: parseInt(f.get('role_id')),
         tenant_id: tenantId, expires_hours: parseInt(f.get('expires_hours')),
       }});
-      const full = `${location.origin}${inv.invite_url}`;
+      const full = new URL(inv.invite_url, location.origin).href;
       closeModal();
       openModal(`
         <div class="modal-head"><h2>Invite Link Ready</h2>
@@ -1202,7 +1192,7 @@ async function openInviteForm(tenantId, tenantName) {
                       padding:12px 14px;font-family:var(--mono);font-size:12.5px;word-break:break-all;
                       user-select:all">${esc(full)}</div>
           <button class="btn btn-primary" style="margin-top:14px;width:100%;justify-content:center"
-            onclick="copyInviteLink('${esc(full)}')">
+            onclick="copyInviteLink(${js(full)})">
             ${icon('download', 15)} Copy link
           </button>
         </div>
@@ -1237,7 +1227,7 @@ async function pageMspUsers() {
       <td>
         <div style="display:flex;gap:6px">
           <button class="btn btn-ghost btn-sm" onclick="openUserForm(${u.tenant_id || 'null'}, ${u.id})">${icon('edit', 14)}</button>
-          <button class="btn btn-ghost btn-sm" onclick="openPermEditor(${u.id},'${esc(u.name)}')">${icon('lock', 14)} Perms</button>
+          <button class="btn btn-ghost btn-sm" onclick="openPermEditor(${u.id},${js(u.name)})">${icon('lock', 14)} Perms</button>
           <button class="btn btn-danger btn-sm" onclick="deleteUser(${u.id}, pageMspUsers)">${icon('trash', 14)}</button>
         </div>
       </td>
@@ -1260,7 +1250,7 @@ async function openClientUsers(tenantId, tenantName) {
       <button class="x-btn" onclick="closeModal()">✕</button></div>
     <div class="modal-body" id="cu-body"></div>
     <div class="modal-foot" style="gap:8px">
-      <button class="btn btn-ghost" onclick="openInviteForm(${tenantId},'${esc(tenantName)}')">${icon('plus', 14)} Invite</button>
+      <button class="btn btn-ghost" onclick="openInviteForm(${tenantId},${js(tenantName)})">${icon('plus', 14)} Invite</button>
       <button class="btn btn-accent" onclick="openUserForm(${tenantId})">${icon('plus', 14)} Add User</button>
     </div>`, true);
 
@@ -1276,8 +1266,8 @@ async function openClientUsers(tenantId, tenantName) {
       </div>
       <div class="acts">
         <button class="icon-btn" onclick="openUserForm(${tenantId},${u.id})">${icon('edit', 16)}</button>
-        <button class="icon-btn" onclick="openPermEditor(${u.id},'${esc(u.name)}')">${icon('lock', 16)}</button>
-        <button class="icon-btn danger" onclick="deleteClientUserAndRefresh(${u.id},${tenantId},'${esc(tenantName)}')">${icon('trash', 16)}</button>
+        <button class="icon-btn" onclick="openPermEditor(${u.id},${js(u.name)})">${icon('lock', 16)}</button>
+        <button class="icon-btn danger" onclick="deleteClientUserAndRefresh(${u.id},${tenantId},${js(tenantName)})">${icon('trash', 16)}</button>
       </div>
     </div>`).join('')}</div>`;
 }
@@ -1289,8 +1279,11 @@ async function deleteClientUserAndRefresh(userId, tenantId, tenantName) {
 async function openUserForm(tenantId = null, userId = null) {
   let roles = [], tenants = [], u = { name: '', email: '', role_id: '', active: true, is_msp_staff: false };
   try { [roles, tenants] = await Promise.all([api('/users/roles/all'), isMSP() ? api('/tenants') : Promise.resolve([])]); }
-  catch (_) {}
-  if (userId) { try { const all = await api('/users'); u = all.find(x => x.id === userId) || u; } catch (_) {} }
+  catch (e) { return toast(e.message, 'err'); }
+  if (userId) {
+    try { u = (await api('/users')).find(x => x.id === userId); } catch (e) { return toast(e.message, 'err'); }
+    if (!u) return toast('User not found', 'err');
+  }
 
   const tenantOpts = isMSP()
     ? `<option value="">MSP Staff (no tenant)</option>` +
@@ -1333,7 +1326,7 @@ async function openUserForm(tenantId = null, userId = null) {
       name: f.get('name'), email: f.get('email'),
       role_id: parseInt(f.get('role_id')), active: !!f.get('active'),
       is_msp_staff: !!f.get('is_msp_staff'),
-      tenant_id: f.get('tenant_id') ? parseInt(f.get('tenant_id')) : (tenantId || null),
+      tenant_id: isMSP() ? (f.get('tenant_id') ? parseInt(f.get('tenant_id')) : null) : (tenantId || null),
     };
     if (f.get('password')) body.password = f.get('password');
     const btn = e.target.querySelector('[type=submit]'); btn.disabled = true;
@@ -1352,7 +1345,9 @@ async function deleteUser(id, callback) {
 }
 
 // ============ PERMISSION EDITOR ============
-async function openPermEditor(userId, userName) {
+let _permUserName = '';
+async function openPermEditor(userId, userName = _permUserName) {
+  _permUserName = userName;
   let data;
   try { data = await api('/users/' + userId + '/permissions'); }
   catch (e) { return toast(e.message, 'err'); }
@@ -1401,11 +1396,11 @@ async function openPermEditor(userId, userName) {
 }
 
 async function setPerm(userId, key, granted) {
-  try { await api('/users/' + userId + '/permissions', { method: 'PUT', json: { permission_key: key, granted } }); openPermEditor(userId, ''); }
+  try { await api('/users/' + userId + '/permissions', { method: 'PUT', json: { permission_key: key, granted } }); openPermEditor(userId); }
   catch (e) { toast(e.message, 'err'); }
 }
 async function clearPerm(userId, key) {
-  try { await api('/users/' + userId + '/permissions/' + key, { method: 'DELETE' }); openPermEditor(userId, ''); }
+  try { await api('/users/' + userId + '/permissions/' + key, { method: 'DELETE' }); openPermEditor(userId); }
   catch (e) { toast(e.message, 'err'); }
 }
 
@@ -1451,7 +1446,7 @@ async function renderPublicCheckin(token) {
           <div style="font-size:14px;margin-top:4px">${esc(info.asset_name)}</div>
           ${info.assigned_to ? `<div style="font-size:12.5px;color:var(--text-muted);margin-top:4px">Assigned to ${esc(info.assigned_to)}</div>` : ''}
         </div>
-        <button id="checkin-btn" class="btn btn-primary" style="width:100%;justify-content:center;padding:11px" onclick="_submitPublicCheckin('${token}')">
+        <button id="checkin-btn" class="btn btn-primary" style="width:100%;justify-content:center;padding:11px" onclick="_submitPublicCheckin(${js(token)})">
           Check In Asset
         </button>
         <div id="checkin-result"></div>
@@ -1618,11 +1613,6 @@ async function renderSignupPage() {
             <input name="email" type="email" placeholder="you@yourcompany.com" required autocomplete="email"></div>
           <div class="field"><label>Password <span style="color:var(--text-faint);font-weight:400">(min 8 chars)</span></label>
             <input name="password" type="password" minlength="8" required autocomplete="new-password"></div>
-          <label style="display:flex;align-items:flex-start;gap:10px;margin-bottom:18px;cursor:pointer;font-size:13.5px;color:var(--text-muted)">
-            <input name="agree_terms" type="checkbox" required style="margin-top:3px;flex-shrink:0">
-            I agree to the <a href="https://usetether.ca/terms" target="_blank" style="color:var(--accent)">Terms of Service</a>
-            and <a href="https://usetether.ca/privacy" target="_blank" style="color:var(--accent)">Privacy Policy</a>
-          </label>
           <button class="btn btn-accent" style="width:100%;justify-content:center;padding:12px;font-size:15px" type="submit">
             Start free trial
           </button>
@@ -1638,9 +1628,6 @@ async function renderSignupPage() {
     const btn = e.target.querySelector('button[type=submit]');
     const f   = new FormData(e.target);
 
-    if (!f.get('agree_terms')) {
-      toast('Please agree to the Terms of Service to continue', 'err'); return;
-    }
     if (f.get('password').length < 8) {
       toast('Password must be at least 8 characters', 'err'); return;
     }
@@ -1656,14 +1643,15 @@ async function renderSignupPage() {
           email:       f.get('email'),
           password:    f.get('password'),
           msp_name:    f.get('msp_name'),
-          agree_terms: true,
         }),
       });
       const data = await r.json();
-      if (!r.ok) throw new Error(data.detail || 'Signup failed');
+      if (!r.ok) throw new Error(errorText(data.detail) || 'Signup failed');
 
       // Store token and boot
-      localStorage.setItem('token', data.access_token);
+      State.token = data.access_token;
+      localStorage.setItem('tt_token', State.token);
+      window.history.replaceState({}, '', '/');
       toast(`Welcome to Tether! Your 30-day trial has started.`);
       await boot();
     } catch(err) {

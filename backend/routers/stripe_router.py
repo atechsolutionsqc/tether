@@ -19,7 +19,7 @@ Environment variables required:
   STRIPE_PRICE_GROWTH_ANNUAL
   STRIPE_PRICE_SCALE_MONTHLY
   STRIPE_PRICE_SCALE_ANNUAL
-  APP_URL  (e.g. https://usetether.ca)
+  APP_URL  (e.g. https://yourdomain.com)
 
 Stripe webhook events handled:
   checkout.session.completed       → activate tier
@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 from db.database import get_db
 from models.models import MspBilling, User
 from billing import TIERS, TIER_ORDER, is_saas
-from security import get_current_user, CurrentUser
+from security import get_current_user, CurrentUser, app_url
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -48,7 +48,7 @@ router = APIRouter()
 # ── Stripe client setup ────────────────────────────────────────────────────────
 STRIPE_SECRET_KEY    = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
-APP_URL              = os.environ.get("APP_URL", "https://usetether.ca")
+APP_URL              = app_url()
 
 if STRIPE_SECRET_KEY:
     stripe.api_key = STRIPE_SECRET_KEY
@@ -198,7 +198,7 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
     The endpoint must be publicly accessible (no auth header).
 
     Stripe Dashboard → Developers → Webhooks → Add endpoint:
-      URL: https://usetether.ca/api/stripe/webhook
+      URL: https://yourdomain.com/api/stripe/webhook
       Events: checkout.session.completed, customer.subscription.updated,
               customer.subscription.deleted, invoice.payment_failed
     """
@@ -207,25 +207,35 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
 
     if STRIPE_WEBHOOK_SECRET:
         try:
-            event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
-        except stripe.error.SignatureVerificationError:
+            # to_dict(): since stripe 15 its objects are no longer dictionaries (no .get()).
+            event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET).to_dict()
+        except stripe.SignatureVerificationError:
             log.warning("Stripe webhook signature verification failed")
             raise HTTPException(400, "Invalid signature")
+        except ValueError:
+            raise HTTPException(400, "Invalid webhook payload format")
     elif is_saas():
         log.error("STRIPE_WEBHOOK_SECRET is not configured — rejecting webhook")
         raise HTTPException(500, "Webhook secret not configured")
     else:
         try:
             event = json.loads(payload.decode("utf-8"))
-        except json.JSONDecodeError:
+        except ValueError:
             raise HTTPException(400, "Invalid webhook payload format")
 
-    etype = event["type"]
-    data  = event["data"]["object"]
+    try:
+        etype = event["type"]
+        data  = event["data"]["object"]
+    except (KeyError, TypeError):
+        raise HTTPException(400, "Invalid webhook payload format")
     log.info(f"Stripe webhook: {etype}")
 
     row = db.query(MspBilling).first()
     if not row:
+        return Response(status_code=200)
+    if not row.stripe_customer_id or data.get("customer") != row.stripe_customer_id:
+        # The same Stripe account can have other customers. Checkout saves our customer first.
+        log.info("Stripe webhook ignored: not the customer of this installation")
         return Response(status_code=200)
 
     try:
@@ -243,8 +253,9 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
 
     except Exception as exc:
         log.error(f"Webhook handler error ({etype}): {exc}", exc_info=True)
-        # Return 200 anyway — Stripe shouldn't retry on app errors
-        return Response(status_code=200)
+        db.rollback()
+        # Not 200: then Stripe sends it again later and shows the failure in its dashboard.
+        return Response(status_code=500)
 
     return Response(status_code=200)
 
@@ -261,14 +272,14 @@ def _handle_checkout_completed(session, row: MspBilling, db: Session):
         return
 
     # Fetch the subscription to get the price ID
-    sub = stripe.Subscription.retrieve(sub_id)
+    sub = stripe.Subscription.retrieve(sub_id).to_dict()
     _apply_subscription(sub, row, db)
 
     log.info(f"Checkout completed → tier={row.tier} interval={row.billing_interval}")
 
     # Send upgrade confirmation email
     try:
-        from email_service import send_email, _base_template, APP_URL
+        from email_service import send_email, _base_template
         if row.billing_email:
             tier_name = TIERS.get(row.tier, {}).get("name", row.tier.title())
             html = f"""
@@ -294,17 +305,23 @@ def _handle_checkout_completed(session, row: MspBilling, db: Session):
 
 def _handle_subscription_updated(sub, row: MspBilling, db: Session):
     """Subscription changed (plan switch, renewal, etc.) → sync tier."""
+    if sub.get("status") in ("canceled", "unpaid", "incomplete", "incomplete_expired"):
+        if sub.get("status") != "incomplete":
+            _handle_subscription_deleted(sub, row, db)
+        return
     _apply_subscription(sub, row, db)
     log.info(f"Subscription updated → tier={row.tier} interval={row.billing_interval}")
 
 
 def _handle_subscription_deleted(sub, row: MspBilling, db: Session):
-    """Subscription cancelled → downgrade to trial (or expired trial)."""
+    """Subscription cancelled → downgrade to an expired trial."""
+    if row.stripe_subscription_id != sub.get("id"):
+        return      # an older subscription; the current one goes on
     row.tier                   = "trial"
     row.billing_interval       = "monthly"
     row.stripe_subscription_id = None
     row.stripe_price_id        = None
-    row.trial_ends_at          = None   # mark as expired trial
+    row.trial_ends_at          = datetime.utcnow()   # expired: no second free trial
     row.updated_at             = datetime.utcnow()
     db.commit()
     log.info("Subscription deleted → reverted to trial (expired)")
@@ -313,12 +330,15 @@ def _handle_subscription_deleted(sub, row: MspBilling, db: Session):
 def _apply_subscription(sub, row: MspBilling, db: Session):
     """Extract tier/interval from a Stripe subscription object and save."""
     # Get price ID from subscription items
-    items = sub.get("items", {}).get("data", [])
+    items = (sub.get("items") or {}).get("data") or []
     if not items:
-        return
+        raise ValueError(f"Subscription {sub.get('id')} has no items")
 
     price_id = items[0]["price"]["id"]
-    tier_key, interval = PRICE_TO_TIER.get(price_id, ("starter", "monthly"))
+    if price_id not in PRICE_TO_TIER:
+        # Guessing would silently give the wrong plan. The error makes Stripe retry.
+        raise ValueError(f"Unknown Stripe price {price_id}: check the STRIPE_PRICE_... settings")
+    tier_key, interval = PRICE_TO_TIER[price_id]
 
     row.tier                   = tier_key
     row.billing_interval       = interval
@@ -352,10 +372,12 @@ def subscription_details(
 
     if has_sub and _stripe_enabled():
         try:
-            sub = stripe.Subscription.retrieve(row.stripe_subscription_id)
-            details["current_period_end"] = datetime.fromtimestamp(
-                sub["current_period_end"]
-            ).strftime("%Y-%m-%d")
+            sub = stripe.Subscription.retrieve(row.stripe_subscription_id).to_dict()
+            # Newer Stripe versions keep the period on the item instead of the subscription.
+            items = (sub.get("items") or {}).get("data") or [{}]
+            period_end = sub.get("current_period_end") or items[0].get("current_period_end")
+            if period_end:
+                details["current_period_end"] = datetime.fromtimestamp(period_end).strftime("%Y-%m-%d")
             details["cancel_at_period_end"] = sub.get("cancel_at_period_end", False)
             details["status"] = sub.get("status", "unknown")
         except Exception as e:

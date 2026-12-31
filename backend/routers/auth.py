@@ -8,7 +8,8 @@ from models.models import User
 from schemas.schemas import Token, PasswordChange
 from security import (verify_password, create_token, hash_password,
                        get_current_user, CurrentUser, resolve_tenant_slug,
-                       validate_password_strength, create_totp_challenge_token)
+                       validate_password_strength, create_totp_challenge_token,
+                       find_user_by_email, normalise_email, PREVIEW_EMAIL_PREFIX)
 from rate_limit import is_limited, consume, clear
 import audit
 
@@ -35,11 +36,14 @@ def login(request: Request, form: OAuth2PasswordRequestForm = Depends(),
     from models.models import Tenant, TenantDomain
 
     ip = request.client.host if request.client else "unknown"
-    _check_login_rate(ip, form.username)
+    email = normalise_email(form.username)
+    _check_login_rate(ip, email)
 
-    user = db.query(User).filter(User.email == form.username).first()
+    user = find_user_by_email(db, form.username)
+    if user and user.email.startswith(PREVIEW_EMAIL_PREFIX):
+        user = None
     if not user or not verify_password(form.password, user.password_hash):
-        _record_failed_login(ip, form.username)
+        _record_failed_login(ip, email)
         audit.log(db, "auth.login_failed", resource_id=form.username,
                   detail="Failed login attempt", ip_address=ip)
         raise HTTPException(status_code=401, detail="Incorrect email or password")
@@ -63,12 +67,12 @@ def login(request: Request, form: OAuth2PasswordRequestForm = Depends(),
         UserTotp.user_id == user.id, UserTotp.enabled == True  # noqa: E712
     ).first()
     if totp_record:
-        clear("login_fail", form.username)
+        clear("login_fail", email)
         return {"totp_required": True, "totp_token": create_totp_challenge_token(user.id)}
 
     user.last_login = datetime.utcnow()
     db.commit()
-    clear("login_fail", form.username)  # clear per-email counter only; IP counter is intentionally kept
+    clear("login_fail", email)  # clear per-email counter only; IP counter is intentionally kept
     audit.log(db, "auth.login", actor_id=user.id, actor_email=user.email,
               actor_name=user.name, tenant_id=user.tenant_id,
               resource_id=user.email, ip_address=ip)
@@ -106,4 +110,6 @@ def change_password(body: PasswordChange,
         raise HTTPException(status_code=400, detail=str(exc))
     user.password_hash = hash_password(body.new_password)
     db.commit()
-    return {"ok": True}
+    # Older sessions end now. This one goes on with a new token.
+    return {"ok": True, "access_token": create_token(user.id, user.tenant_id, user.is_msp_staff,
+                                                     user.password_hash)}

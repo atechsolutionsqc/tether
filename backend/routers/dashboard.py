@@ -29,7 +29,7 @@ def _tenant_stats(db, tenant_id):
                    .order_by(Asset.warranty_expiry).all()
     recent = db.query(CheckoutLog)\
                .join(Asset).filter(Asset.tenant_id == tenant_id)\
-               .order_by(CheckoutLog.timestamp.desc()).limit(8).all()
+               .order_by(CheckoutLog.timestamp.desc(), CheckoutLog.id.desc()).limit(8).all()
     overdue_maint = db.query(AssetMaintenance).filter(
         AssetMaintenance.tenant_id == tenant_id,
         AssetMaintenance.status.in_(["scheduled", "overdue"]),
@@ -108,13 +108,12 @@ def stats(db: Session = Depends(get_db),
         # MSP root dashboard — aggregate across all tenants
         tenants = db.query(Tenant).filter(Tenant.active == True).all()
         all_assets = db.query(Asset).count()
-        all_value  = db.query(func.coalesce(func.sum(Asset.purchase_cost), 0)).scalar() or 0
         soon = date.today() + timedelta(days=30)
         all_expiring = db.query(Asset).filter(
             Asset.warranty_expiry != None,
             Asset.warranty_expiry <= soon,
             Asset.warranty_expiry >= date.today()).count()
-        client_summaries = []
+        client_summaries, by_currency = [], {}
         for t in tenants:
             ta = db.query(Asset).filter(Asset.tenant_id == t.id).count()
             td = db.query(Asset).filter(Asset.tenant_id == t.id,
@@ -125,7 +124,10 @@ def stats(db: Session = Depends(get_db),
                                           Asset.warranty_expiry != None,
                                           Asset.warranty_expiry <= soon,
                                           Asset.warranty_expiry >= date.today()).count()
+            currency = t.currency or "USD"
+            by_currency[currency] = by_currency.get(currency, 0) + tv
             client_summaries.append({
+                "currency": currency,
                 "id": t.id, "name": t.name, "slug": t.slug,
                 "total_assets": ta, "deployed": td,
                 "total_value": round(tv, 2), "expiring_warranties": exp,
@@ -134,7 +136,9 @@ def stats(db: Session = Depends(get_db),
             "mode": "msp",
             "total_clients": len(tenants),
             "total_assets": all_assets,
-            "total_value": round(all_value, 2),
+            # Different currencies cannot be added up. One total only when there is one currency.
+            "total_value": round(sum(by_currency.values()), 2) if len(by_currency) <= 1 else None,
+            "value_by_currency": {c: round(v, 2) for c, v in sorted(by_currency.items()) if v},
             "expiring_soon": all_expiring,
             "clients": client_summaries,
         }

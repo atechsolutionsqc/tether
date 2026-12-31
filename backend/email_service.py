@@ -4,7 +4,7 @@ email_service.py — Configurable email sending with white-label branding.
 Configure via .env:
 
   EMAIL_PROVIDER=smtp        # smtp | resend | sendgrid | none (default)
-  EMAIL_FROM=noreply@usetether.ca
+  EMAIL_FROM=noreply@yourdomain.com   # required when a provider is set
   EMAIL_FROM_NAME=Tether
 
   # SMTP
@@ -34,9 +34,10 @@ from typing import Optional
 log = logging.getLogger(__name__)
 
 EMAIL_PROVIDER  = os.environ.get("EMAIL_PROVIDER", "none").lower()
-EMAIL_FROM      = os.environ.get("EMAIL_FROM", "noreply@usetether.ca")
+EMAIL_FROM      = os.environ.get("EMAIL_FROM", "").strip()
 EMAIL_FROM_NAME = os.environ.get("EMAIL_FROM_NAME", "Tether")
-APP_URL         = os.environ.get("APP_URL", "https://usetether.ca")
+from security import app_url
+APP_URL         = app_url()
 
 
 def get_tenant_branding(tenant) -> dict:
@@ -69,6 +70,10 @@ def send_email(to: str, subject: str, html: str, text: Optional[str] = None,
     if EMAIL_PROVIDER == "none":
         log.info(f"[email disabled] TO={to} SUBJECT={subject}\n{text or html}")
         return True
+
+    if not effective_address:
+        log.error("E-mail to %s not sent: set EMAIL_FROM in .env to an address on your own domain", to)
+        return False
 
     try:
         if EMAIL_PROVIDER == "smtp":

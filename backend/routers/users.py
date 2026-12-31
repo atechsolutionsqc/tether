@@ -5,6 +5,8 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 from db.database import get_db
 from models.models import Employee, Asset, CheckoutLog
+from db.cleanup import before_employee_delete
+from asset_rules import set_state
 from schemas.schemas import EmployeeIn
 from security import get_current_user, CurrentUser, get_tenant_id
 
@@ -75,6 +77,7 @@ def delete(eid: int, db: Session = Depends(get_db),
     if not e or (tenant_id is not None and e.tenant_id != tenant_id):
         raise HTTPException(404, "Not found")
     if e.assets: raise HTTPException(400, "Person still has assets assigned — use POST /{id}/reassign first")
+    before_employee_delete(db, [e.id])
     db.delete(e); db.commit()
     return {"ok": True}
 
@@ -104,14 +107,15 @@ def bulk_reassign(
         dest = db.query(Employee).get(body.to_employee_id)
         if not dest:
             raise HTTPException(404, "Target employee not found")
-        if tenant_id is not None and dest.tenant_id != tenant_id:
+        if dest.tenant_id != src.tenant_id:
             raise HTTPException(404, "Target employee not found")
+        if dest.id == src.id:
+            raise HTTPException(400, "Choose another person")
 
     moved = 0
     for asset in list(src.assets):
-        asset.assigned_to_id = dest.id if dest else None
-        if dest is None:
-            asset.status = "available"
+        set_state(db, asset, asset.status, dest.id if dest else None,
+                  note=f"Moved from {src.name}" if dest else f"Unassigned from {src.name}")
         moved += 1
 
     db.commit()
@@ -137,7 +141,7 @@ def employee_history(
         db.query(CheckoutLog, Asset)
         .join(Asset, CheckoutLog.asset_id == Asset.id)
         .filter(CheckoutLog.employee_id == eid)
-        .order_by(desc(CheckoutLog.timestamp))
+        .order_by(desc(CheckoutLog.timestamp), desc(CheckoutLog.id))
         .all()
     )
 

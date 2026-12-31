@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from typing import Optional, List
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -44,6 +44,14 @@ class UserIn(BaseModel):
     tenant_id: Optional[int]    = None
     is_msp_staff: bool          = False
     active: bool                = True
+
+    @field_validator("email")
+    @classmethod
+    def _lower_email(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not v:
+            raise ValueError("Email is required")
+        return v
 
 class UserOut(BaseModel):
     id: int
@@ -119,7 +127,7 @@ class AssetIn(BaseModel):
     serial:          str            = Field("", max_length=100)
     model:           str            = Field("", max_length=100)
     manufacturer:    str            = Field("", max_length=100)
-    status:          str            = Field("available", max_length=40)
+    status:          str            = Field("available", pattern="^(available|deployed|maintenance|retired)$")
     notes:           str            = Field("", max_length=2000)
     purchase_date:    Optional[date]  = None
     purchase_cost:    Optional[float] = None
@@ -157,10 +165,11 @@ class HistoryOut(BaseModel):
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 class SettingsIn(BaseModel):
-    name:               str            = Field(..., min_length=1, max_length=120)
-    currency:           str            = Field(..., max_length=10)
-    logo_url:           str            = Field("", max_length=500)
-    accent_color:       str            = Field("#d4f034", max_length=20)
+    """Only the fields that are sent are changed: the page has several separate forms."""
+    name:               Optional[str]  = Field(None, min_length=1, max_length=120)
+    currency:           Optional[str]  = Field(None, min_length=1, max_length=10)
+    logo_url:           Optional[str]  = Field(None, max_length=500)
+    accent_color:       Optional[str]  = Field(None, max_length=20)
     email_from_name:    Optional[str]  = Field(None, max_length=120)
     email_from_address: Optional[str]  = Field(None, max_length=320)
     email_logo_url:     Optional[str]  = Field(None, max_length=500)

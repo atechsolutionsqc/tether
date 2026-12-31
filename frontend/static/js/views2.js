@@ -1,17 +1,15 @@
 // ============ ASSETS LIST ============
 const AssetFilters = { q: '', status: '', category_id: '', location_id: '', department: '', sort: 'asset_tag', order: 'asc', page: 1 };
 let _lookups = { categories: [], locations: [], employees: [] };
+let _savedViews = [];
+function clearLookups() { _lookups = { categories: [], locations: [], employees: [] }; selectedAssetIds.clear(); }
 let selectedAssetIds = new Set();
 
 async function loadLookups() {
-  const [cats, locs, emps] = await Promise.all([
-    api('/categories'), api('/locations'), api('/employees'),
+  const [categories, locations, employees] = await Promise.all([
+    apiAll('/categories'), apiAll('/locations'), apiAll('/employees'),
   ]);
-  _lookups = {
-    categories: cats.items ?? cats,
-    locations:  locs.items ?? locs,
-    employees:  emps.items ?? emps,
-  };
+  _lookups = { categories, locations, employees };
 }
 
 async function pageAssets() {
@@ -21,16 +19,17 @@ async function pageAssets() {
     <button class="btn btn-ghost" onclick="exportCsv()">${icon('download', 16)}Export</button>
     <button class="btn btn-accent" onclick="openAssetForm()">${icon('plus', 16)}New Asset</button>`;
   page.innerHTML = pageHeader('Assets', null, actions) + loading();
-  if (!_lookups.categories.length) { try { await loadLookups(); } catch (e) {} }
+  try { await loadLookups(); } catch (e) { toast(e.message, 'err'); }
 
   const catOpts = _lookups.categories.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
   const locOpts = _lookups.locations.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join('');
   let depts = [];
   try { depts = await api('/employees/departments'); } catch (_) {}
   const deptOpts = depts.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
-  let savedViews = [];
-  try { savedViews = await api('/saved-filters'); } catch (_) {}
-  const savedViewOpts = savedViews.map(v => `<option value="${v.id}">${esc(v.name)}</option>`).join('');
+  _savedViews = [];
+  try { _savedViews = await api('/saved-filters'); } catch (_) {}
+  if (!page.isConnected) return;   // another page was opened meanwhile
+  const savedViewOpts = _savedViews.map(v => `<option value="${v.id}">${esc(v.name)}</option>`).join('');
   page.innerHTML = pageHeader('Assets', null, actions) + `
     <div class="toolbar">
       <div class="search">${icon('search', 17)}<input id="f-q" placeholder="Search by tag, name, serial, model…" value="${esc(AssetFilters.q)}"></div>
@@ -39,7 +38,7 @@ async function pageAssets() {
       <select class="filter" id="f-loc"><option value="">All locations</option>${locOpts}</select>
       ${deptOpts ? `<select class="filter" id="f-dept"><option value="">All departments</option>${deptOpts}</select>` : ''}
       <button class="btn btn-ghost btn-sm" onclick="openSaveFilterModal()" title="Save current filters as a named view">${icon('bookmark', 14)} Save View</button>
-      ${savedViewOpts ? `<select class="filter" id="f-saved" style="max-width:160px" onchange="loadSavedFilter(this.value, ${JSON.stringify(savedViews)})"><option value="">Saved views…</option>${savedViewOpts}</select>` : ''}
+      ${savedViewOpts ? `<select class="filter" id="f-saved" style="max-width:160px" onchange="loadSavedFilter(this.value)"><option value="">Saved views…</option>${savedViewOpts}</select>` : ''}
     </div>
     <div id="asset-table">${loading()}</div>`;
 
@@ -94,13 +93,13 @@ async function doSaveFilter() {
     await api('/saved-filters', { method: 'POST', json: { name, filters } });
     closeModal();
     toast('View saved');
-    loadAssets();
+    pageAssets();
   } catch (e) { toast(e.message, 'err'); }
 }
 
-function loadSavedFilter(id, views) {
+function loadSavedFilter(id) {
   if (!id) return;
-  const view = views.find(v => String(v.id) === String(id));
+  const view = _savedViews.find(v => String(v.id) === String(id));
   if (!view) return;
   const f = view.filters || {};
   AssetFilters.q           = f.q           || '';
@@ -110,18 +109,21 @@ function loadSavedFilter(id, views) {
   AssetFilters.department  = f.department  || '';
   AssetFilters.page        = 1;
   selectedAssetIds.clear();
-  loadAssets();
+  pageAssets();
 }
 
 function goPrevPage() { if (AssetFilters.page > 1) { AssetFilters.page--; selectedAssetIds.clear(); loadAssetTable(); } }
 function goNextPage(pages) { if (AssetFilters.page < pages) { AssetFilters.page++; selectedAssetIds.clear(); loadAssetTable(); } }
 
+let _assetTableCall = 0;
 async function loadAssetTable() {
-  const wrap = document.getElementById('asset-table');
+  const call = ++_assetTableCall;
   const params = new URLSearchParams();
   Object.entries(AssetFilters).forEach(([k, v]) => { if (v) params.append(k, v); });
   let data;
   try { data = await api('/assets?' + params); } catch (e) { toast(e.message, 'err'); return; }
+  const wrap = document.getElementById('asset-table');
+  if (!wrap || call !== _assetTableCall) return;   // another page, or a newer search
 
   const { items, total, page, pages } = data;
 
@@ -268,7 +270,7 @@ async function _bulkStatus(status) {
   const ids = [...selectedAssetIds];
   if (!ids.length) return;
   try {
-    const r = await api('/assets/bulk/status', 'POST', { asset_ids: ids, status });
+    const r = await api('/assets/bulk/status', { method: 'POST', json: { asset_ids: ids, status } });
     toast(`${r.updated} asset${r.updated !== 1 ? 's' : ''} updated${r.skipped ? `, ${r.skipped} skipped` : ''}`);
     selectedAssetIds.clear();
     loadAssetTable();
@@ -281,7 +283,7 @@ async function _bulkLocation(location_id) {
   const ids = [...selectedAssetIds];
   if (!ids.length) return;
   try {
-    const r = await api('/assets/bulk/location', 'POST', { asset_ids: ids, location_id });
+    const r = await api('/assets/bulk/location', { method: 'POST', json: { asset_ids: ids, location_id } });
     toast(`${r.updated} asset${r.updated !== 1 ? 's' : ''} moved${r.skipped ? `, ${r.skipped} skipped` : ''}`);
     selectedAssetIds.clear();
     loadAssetTable();
@@ -293,7 +295,7 @@ async function _bulkDelete() {
   if (!ids.length) return;
   if (!confirm(`Delete ${ids.length} asset${ids.length !== 1 ? 's' : ''}? This cannot be undone.`)) return;
   try {
-    const r = await api('/assets/bulk/delete', 'POST', { asset_ids: ids });
+    const r = await api('/assets/bulk/delete', { method: 'POST', json: { asset_ids: ids } });
     toast(`${r.deleted} asset${r.deleted !== 1 ? 's' : ''} deleted${r.skipped ? `, ${r.skipped} skipped` : ''}`);
     selectedAssetIds.clear();
     loadAssetTable();
@@ -324,25 +326,26 @@ function _printLabels() {
     const btn = document.getElementById('label-print-btn');
     btn.disabled = true; btn.textContent = 'Generating…';
     const size = document.getElementById('label-size').value;
+    // Opened before waiting for the server: afterwards the browser blocks it as a pop-up.
+    const w = window.open('', '_blank');
     try {
-      const res = await fetch('/api/assets/labels', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${State.token}` },
-        body: JSON.stringify({ asset_ids: ids, size }),
-      });
-      if (!res.ok) { const e = await res.json().catch(()=>{}); throw new Error(e?.detail || 'Failed'); }
-      const html = await res.text();
-      const w = window.open('', '_blank');
-      w.document.write(html);
+      if (!w) throw new Error('The browser blocked the new window. Allow pop-ups for this site.');
+      const res = await api('/assets/labels', { method: 'POST', json: { asset_ids: ids, size } });
+      w.document.write(await res.text());
       w.document.close();
+      w.document.getElementById('print-btn').onclick = () => w.print();
       closeModal();
-    } catch(e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = 'Open Print Page'; }
+    } catch(e) {
+      if (w) w.close();
+      toast(e.message, 'err'); btn.disabled = false; btn.textContent = 'Open Print Page';
+    }
   };
 }
 
 // ============ ASSET FORM ============
 async function openAssetForm(id = null) {
-  if (!_lookups.categories.length) await loadLookups();
+  // Always load these lists: with an incomplete list the form would clear the location or person.
+  try { await loadLookups(); } catch (e) { return toast(e.message, 'err'); }
   let a = { asset_tag: '', name: '', serial: '', model: '', manufacturer: '', status: 'available', notes: '', purchase_date: '', purchase_cost: '', warranty_expiry: '', useful_life_years: '', salvage_value: '', category_id: '', location_id: '', assigned_to_id: '', custom_fields: [] };
   if (id) { try { a = await api('/assets/' + id); } catch (e) { return toast(e.message, 'err'); } }
 
@@ -434,10 +437,11 @@ async function openAssetForm(id = null) {
       const saved = await api(id ? '/assets/' + id : '/assets', { method: id ? 'PUT' : 'POST', json: payload });
       const assetId = saved.id || id;
       if (cfValues.length && assetId) {
-        try { await api(`/custom-fields/values/${assetId}`, { method: 'PUT', json: cfValues }); } catch (_) {}
+        try { await api(`/custom-fields/values/${assetId}`, { method: 'PUT', json: cfValues }); }
+        catch (err) { toast('Asset saved, but not its custom fields: ' + err.message, 'err'); }
       }
       closeModal(); toast(id ? 'Asset updated' : 'Asset created');
-      State.route === 'asset' ? pageAssetDetail() : loadAssetTable();
+      if (State.route === 'asset' && id) pageAssetDetail(); else navigate('assets');
     } catch (err) { toast(err.message, 'err'); btn.disabled = false; }
   };
 }
@@ -456,7 +460,7 @@ async function pageAssetDetail() {
   } catch (e) { toast(e.message, 'err'); navigate('assets'); return; }
 
   const back = `<button class="btn btn-ghost btn-sm" onclick="navigate('assets')">${icon('back', 16)}Back</button>`;
-  const checkAction = a.status === 'deployed'
+  const checkAction = !['deployed', 'available'].includes(a.status) ? '' : a.status === 'deployed'
     ? `<button class="btn btn-ghost" onclick="openCheckin(${a.id})">${icon('arrowIn', 16)}Check In</button>`
     : `<button class="btn btn-accent" onclick="openCheckout(${a.id})">${icon('arrowOut', 16)}Check Out</button>`;
   const actions = `${checkAction}<button class="btn btn-ghost" onclick="openAssetForm(${a.id})">${icon('edit', 16)}Edit</button><button class="btn btn-danger" onclick="deleteAsset(${a.id})">${icon('trash', 16)}</button>`;
@@ -495,7 +499,7 @@ async function pageAssetDetail() {
           <div class="panel-body qr-box">
             <img id="asset-qr-img" alt="QR code">
             <p class="muted" style="margin-top:10px;font-size:12.5px">Encodes <span class="tag">${esc(a.asset_tag)}</span></p>
-            <button class="btn btn-ghost btn-sm" style="margin-top:10px" onclick="downloadQr(${a.id}, '${esc(a.asset_tag)}')">${icon('download', 15)}Download</button>
+            <button class="btn btn-ghost btn-sm" style="margin-top:10px" onclick="downloadQr(${a.id}, ${js(a.asset_tag)})">${icon('download', 15)}Download</button>
             ${can('assets.edit') ? `<button class="btn btn-ghost btn-sm" style="margin-top:6px" onclick="generateCheckinLink(${a.id})">${icon('link', 15)}Self-service link</button>` : ''}
           </div>
         </div>
@@ -569,12 +573,7 @@ async function _uploadAssetPhoto(assetId, input) {
   fd.append('file', file);
   input.value = '';
   try {
-    const r = await fetch(`/api/assets/${assetId}/photos`, {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${State.token}`, 'x-tenant': State.settings?.slug || '' },
-      body: fd,
-    });
-    if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.detail || 'Upload failed'); }
+    await api(`/assets/${assetId}/photos`, { method: 'POST', body: fd });
     const photos = await api(`/assets/${assetId}/photos`).catch(() => []);
     const el = document.getElementById('photos-list');
     if (el) el.innerHTML = _renderPhotosList(photos, assetId);
@@ -606,7 +605,7 @@ function _renderMaintenanceList(items, assetId) {
       <div class="t-action">
         <b>${esc(m.title)}</b> ${badge}
         ${m.maintenance_type ? `<span class="muted" style="font-size:12px"> · ${esc(m.maintenance_type)}</span>` : ''}
-        <div class="muted" style="font-size:12px;margin-top:2px">Due: ${m.due_date}${m.assigned_to_name ? ` · ${esc(m.assigned_to_name)}` : ''}${m.notes ? ` · ${esc(m.notes)}` : ''}</div>
+        <div class="muted" style="font-size:12px;margin-top:2px">Due: ${fmtDate(m.due_date)}${m.assigned_to_name ? ` · ${esc(m.assigned_to_name)}` : ''}${m.notes ? ` · ${esc(m.notes)}` : ''}</div>
       </div>
       <div class="t-time">
         ${can('assets.edit') && m.status !== 'done' ? `<button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:11px" onclick="completeMaintenance(${m.id},${assetId})">${icon('check',12)} Done</button>` : ''}
@@ -716,7 +715,7 @@ async function generateCheckinLink(assetId) {
         <div style="display:flex;gap:8px;align-items:center">
           <input id="checkin-link-url" value="${esc(url)}" readonly
             style="flex:1;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);color:var(--text);font-family:var(--mono);font-size:12px">
-          <button class="btn btn-accent btn-sm" onclick="navigator.clipboard.writeText('${esc(url)}').then(()=>toast('Copied'))">Copy</button>
+          <button class="btn btn-accent btn-sm" onclick="copyInviteLink(${js(url)})">Copy</button>
         </div>
       </div>
       <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">Close</button></div>`);
@@ -738,13 +737,7 @@ async function loadQrImage(assetId) {
 async function downloadQr(assetId, assetTag) {
   try {
     const res = await api(`/assets/${assetId}/qr`);
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${assetTag}.png`;
-    a.click();
-    URL.revokeObjectURL(url);
+    saveBlob(await res.blob(), `${assetTag}.png`);
   } catch (e) {
     toast(e.message || 'Unable to download QR', 'err');
   }
@@ -758,12 +751,12 @@ async function deleteAsset(id) {
 
 // ============ CHECKOUT / CHECKIN ============
 async function openCheckout(id) {
-  if (!_lookups.employees.length) await loadLookups();
+  try { await loadLookups(); } catch (e) { return toast(e.message, 'err'); }
   const opts = _lookups.employees.map(e => `<option value="${e.id}">${esc(e.name)}${e.department ? ' · ' + esc(e.department) : ''}</option>`).join('');
   openModal(`
     <div class="modal-head"><h2>Check Out Asset</h2><button class="x-btn" onclick="closeModal()">✕</button></div>
     <form id="co-form"><div class="modal-body">
-      <div class="field"><label>Assign to person</label><select name="employee_id">${opts || '<option value="">No people added yet</option>'}</select></div>
+      <div class="field"><label>Assign to person</label><select name="employee_id" required>${opts ? '<option value="">Choose a person…</option>' + opts : '<option value="">No people added yet</option>'}</select></div>
       <div class="field"><label>Note (optional)</label><input name="note" placeholder="e.g. for new hire onboarding"></div>
     </div><div class="modal-foot"><button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button><button type="submit" class="btn btn-accent">Check Out</button></div></form>`);
   document.getElementById('co-form').onsubmit = async (e) => {
@@ -789,21 +782,15 @@ async function openCheckin(id) {
 
 // ============ CSV ============
 async function exportCsv() {
-  try {
-    const res = await api('/assets/export/csv');
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = 'assets.csv'; a.click();
-    URL.revokeObjectURL(url); toast('Export downloaded');
-  } catch (e) { toast(e.message, 'err'); }
+  if (await downloadFile('/assets/export/csv', 'assets.csv')) toast('Export downloaded');
 }
 
 function openImport() {
   openModal(`
     <div class="modal-head"><h2>Import Assets from CSV</h2><button class="x-btn" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
-      <p class="muted" style="margin-bottom:14px">Upload a CSV with columns: <span class="tag">asset_tag</span>, name, serial, model, manufacturer, status, category, location, assigned_to, purchase_date, purchase_cost, warranty_expiry, notes. Categories, locations and people are created automatically. Existing tags are updated.</p>
-      <div class="field"><input type="file" id="csv-file" accept=".csv"></div>
+      <p class="muted" style="margin-bottom:14px">Upload a CSV with columns: <span class="tag">asset_tag</span>, name, serial, model, manufacturer, status, category, location, assigned_to, purchase_date, purchase_cost, warranty_expiry, notes. Categories, locations and people are created automatically. Existing tags are updated: only the columns in the file, and only where a value is filled in.</p>
+      <div class="field"><input type="file" id="csv-file" accept=".csv" onchange="_resetImport()"></div>
       <div id="import-result"></div>
     </div>
     <div class="modal-foot">
@@ -813,11 +800,18 @@ function openImport() {
     </div>`);
 }
 
+// Another file was chosen: it must be previewed before it can be imported
+function _resetImport() {
+  document.getElementById('import-result').innerHTML = '';
+  document.getElementById('import-confirm-btn').style.display = 'none';
+}
+
 async function doImportPreview() {
   const input = document.getElementById('csv-file');
   if (!input.files.length) return toast('Choose a CSV file first', 'err');
   const fd = new FormData(); fd.append('file', input.files[0]);
   const btn = document.getElementById('import-preview-btn');
+  _resetImport();
   btn.disabled = true; btn.textContent = 'Analysing…';
   try {
     const r = await api('/assets/import/csv/preview', { method: 'POST', body: fd });
@@ -852,9 +846,8 @@ async function doImport() {
     const r = await api('/assets/import/csv', { method: 'POST', body: fd });
     document.getElementById('import-result').innerHTML = `<div class="card" style="padding:14px;margin-top:6px;border-color:var(--green)"><b style="color:var(--green)">${r.created} created</b>, <b>${r.updated} updated</b>.${r.errors.length ? `<div style="color:var(--red);margin-top:8px;font-size:13px">${r.errors.slice(0, 5).map(esc).join('<br>')}</div>` : ''}</div>`;
     btn.style.display = 'none';
-    _lookups = { categories: [], locations: [], employees: [] };
     toast(`Imported ${r.created + r.updated} assets`);
-    loadAssets();
+    if (State.route === 'assets') pageAssets();
   } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = 'Confirm Import'; }
 }
 
@@ -864,8 +857,7 @@ const ICON_CHOICES = ['box', 'laptop', 'monitor', 'tv', 'smartphone', 'server', 
 async function pageCategories() {
   const page = document.getElementById('page');
   page.innerHTML = pageHeader('Categories', null, `<button class="btn btn-accent" onclick="openCatForm()">${icon('plus', 16)}New Category</button>`) + loading();
-  let _catsResp; try { _catsResp = await api('/categories'); } catch (e) { return toast(e.message, 'err'); }
-  const cats = _catsResp.items ?? _catsResp;
+  let cats; try { cats = await apiAll('/categories'); } catch (e) { return toast(e.message, 'err'); }
   _lookups.categories = cats;
   const body = cats.length ? `<div class="chip-grid">${cats.map(c => `
     <div class="chip"><div class="ci"><div class="ico">${icon(c.icon || 'box', 20)}</div><div><b>${esc(c.name)}</b><small>${c.asset_count} asset${c.asset_count !== 1 ? 's' : ''}</small></div></div>
@@ -893,8 +885,7 @@ async function openCatForm(id = null) {
 async function pageLocations() {
   const page = document.getElementById('page');
   page.innerHTML = pageHeader('Locations', null, `<button class="btn btn-accent" onclick="openLocForm()">${icon('plus', 16)}New Location</button>`) + loading();
-  let _locsResp; try { _locsResp = await api('/locations'); } catch (e) { return toast(e.message, 'err'); }
-  const locs = _locsResp.items ?? _locsResp;
+  let locs; try { locs = await apiAll('/locations'); } catch (e) { return toast(e.message, 'err'); }
   _lookups.locations = locs;
   const body = locs.length ? `<div class="chip-grid">${locs.map(l => `
     <div class="chip"><div class="ci"><div class="ico">${icon('pin', 20)}</div><div><b>${esc(l.name)}</b><small>${l.address ? esc(l.address) + ' · ' : ''}${l.asset_count} asset${l.asset_count !== 1 ? 's' : ''}</small></div></div>
@@ -922,12 +913,11 @@ async function openLocForm(id = null) {
 async function pageEmployees() {
   const page = document.getElementById('page');
   page.innerHTML = pageHeader('People', null, `<button class="btn btn-accent" onclick="openEmpForm()">${icon('plus', 16)}New Person</button>`) + loading();
-  let _empsResp; try { _empsResp = await api('/employees'); } catch (e) { return toast(e.message, 'err'); }
-  const emps = _empsResp.items ?? _empsResp;
+  let emps; try { emps = await apiAll('/employees'); } catch (e) { return toast(e.message, 'err'); }
   _lookups.employees = emps;
   const body = emps.length ? `<div class="chip-grid">${emps.map(e => `
     <div class="chip"><div class="ci" style="cursor:pointer" onclick="openEmployeeHistory(${e.id})"><div class="ico" style="background:var(--ink);color:var(--accent)"><b style="font-family:var(--display)">${esc(e.name[0].toUpperCase())}</b></div><div><b>${esc(e.name)}</b><small>${e.department ? esc(e.department) + ' · ' : ''}${e.asset_count} asset${e.asset_count !== 1 ? 's' : ''}</small></div></div>
-    <div class="acts"><button class="icon-btn" title="Assignment history" onclick="openEmployeeHistory(${e.id})">${icon('clock', 16)}</button>${e.asset_count > 0 ? `<button class="icon-btn" title="Bulk reassign assets" onclick="openBulkReassign(${e.id}, ${JSON.stringify(e.name)})">${icon('shuffle', 16)}</button>` : ''}<button class="icon-btn" onclick="openEmpForm(${e.id})">${icon('edit', 16)}</button><button class="icon-btn danger" onclick="delLookup('employees', ${e.id}, 'Person')">${icon('trash', 16)}</button></div></div>`).join('')}</div>`
+    <div class="acts"><button class="icon-btn" title="Assignment history" onclick="openEmployeeHistory(${e.id})">${icon('clock', 16)}</button>${e.asset_count > 0 ? `<button class="icon-btn" title="Bulk reassign assets" onclick="openBulkReassign(${e.id}, ${js(e.name)})">${icon('shuffle', 16)}</button>` : ''}<button class="icon-btn" onclick="openEmpForm(${e.id})">${icon('edit', 16)}</button><button class="icon-btn danger" onclick="delLookup('employees', ${e.id}, 'Person')">${icon('trash', 16)}</button></div></div>`).join('')}</div>`
     : `<div class="card"><div class="empty">${icon('users', 44)}<h3>No people yet</h3><p>Add people to assign assets to them.</p></div></div>`;
   page.innerHTML = pageHeader('People', null, `<button class="btn btn-accent" onclick="openEmpForm()">${icon('plus', 16)}New Person</button>`) + body;
 }
@@ -961,11 +951,11 @@ async function openEmployeeHistory(eid) {
 
     const rows = hist.length ? hist.map(h => `
       <tr>
-        <td><a href="#" onclick="navigate('asset-detail',${h.asset_id});closeModal();return false"
+        <td><a href="#" onclick="closeModal();navigate('asset',${h.asset_id})"
                style="color:var(--accent);font-weight:600">${esc(h.asset_tag)}</a></td>
         <td>${esc(h.asset_name)}</td>
         <td><span class="badge ${h.action}">${h.action}</span></td>
-        <td style="font-size:12px;color:var(--text-muted)">${h.timestamp ? h.timestamp.replace('T',' ').slice(0,16) : '—'}</td>
+        <td style="font-size:12px;color:var(--text-muted)">${fmtDateTime(h.timestamp)}</td>
         <td>${h.currently_assigned
           ? `<span style="font-size:11px;background:rgba(212,240,52,.15);color:var(--accent);padding:2px 7px;border-radius:4px;font-weight:600">Current</span>`
           : ''}</td>
@@ -1007,7 +997,7 @@ async function delLookup(type, id, label) {
 }
 
 async function openBulkReassign(eid, name) {
-  if (!_lookups.employees.length) await loadLookups();
+  try { await loadLookups(); } catch (e) { return toast(e.message, 'err'); }
   const others = _lookups.employees.filter(e => e.id !== eid);
   const opts = others.map(e => `<option value="${e.id}">${esc(e.name)}${e.department ? ' · ' + esc(e.department) : ''}</option>`).join('');
   openModal(`
@@ -1046,7 +1036,8 @@ async function doReassignAndDelete(eid) {
 async function pageSettings() {
   const page = document.getElementById('page');
   const s = State.settings;
-  const canEdit = can('settings.manage');
+  const inClient = s.mode === 'tenant';   // at the MSP level there is no company to set up
+  const canEdit = inClient && can('settings.manage');
 
   const emailBrandPanel = canEdit ? `
     <div class="panel">
@@ -1084,11 +1075,11 @@ async function pageSettings() {
       </div>
     </div>` : '';
 
-  const canManageCats = can('categories.manage');
+  const canManageCats = inClient && can('categories.manage');
 
   page.innerHTML = pageHeader('Settings') + `
     <div style="max-width:560px;display:flex;flex-direction:column;gap:18px">
-      <div class="panel"><div class="panel-head"><h3>Organisation</h3></div><div class="panel-body">
+      ${inClient ? `<div class="panel"><div class="panel-head"><h3>Organisation</h3></div><div class="panel-body">
         <form id="settings-form">
           <div class="field"><label>Name</label>
             <input name="name" value="${esc(s.name)}" ${canEdit?'':'readonly'}></div>
@@ -1108,10 +1099,10 @@ async function pageSettings() {
           <div class="field"><label>Webhook URL <span class="muted" style="font-weight:400;font-size:12px">(optional — receives asset.created, asset.updated, asset.deleted, request.status_changed, warranty.expiring)</span></label>
             <input name="webhook_url" type="url" value="${esc(s.webhook_url||'')}" placeholder="https://hooks.example.com/tether" ${canEdit?'':'readonly'}></div>
           <div class="field"><label>Webhook Secret <span class="muted" style="font-weight:400;font-size:12px">(used to compute X-Tether-Signature HMAC-SHA256)</span></label>
-            <input name="webhook_secret" type="password" value="${esc(s.webhook_secret||'')}" placeholder="Leave blank to keep current" autocomplete="off" ${canEdit?'':'readonly'}></div>
+            <input name="webhook_secret" type="password" value="" placeholder="${s.webhook_secret_set ? 'Saved. Leave blank to keep the current one' : 'Optional'}" autocomplete="new-password" ${canEdit?'':'readonly'}></div>
           ${canEdit?`<button class="btn btn-primary" type="submit">Save Settings</button>`:''}
         </form>
-      </div></div>
+      </div></div>` : ''}
       ${emailBrandPanel}
       ${canManageCats ? `<div class="panel" id="cf-panel">
         <div class="panel-head">
@@ -1141,12 +1132,13 @@ async function pageSettings() {
       const body = {name:f.get('name'),currency:f.get('currency'),
                     accent_color:f.get('accent_color'),logo_url:f.get('logo_url'),
                     asset_tag_prefix: f.get('asset_tag_prefix') || null,
-                    webhook_url: f.get('webhook_url') || null,
-                    webhook_secret: f.get('webhook_secret') || null};
+                    webhook_url: f.get('webhook_url') || null};
+      if (f.get('webhook_secret')) body.webhook_secret = f.get('webhook_secret');
       try {
         await api('/settings',{method:'PUT',json:body});
-        State.settings = {...State.settings, ...body};
-        document.documentElement.style.setProperty('--accent', body.accent_color);
+        State.settings = await api('/settings');
+        applyAccent(State.settings.accent_color);
+        renderApp();
         toast('Settings saved');
       } catch(err) { toast(err.message,'err'); }
     };
@@ -1154,10 +1146,6 @@ async function pageSettings() {
     document.getElementById('email-brand-form').onsubmit = async (e) => {
       e.preventDefault(); const f = new FormData(e.target);
       const body = {
-        name:               s.name,
-        currency:           s.currency,
-        logo_url:           s.logo_url || '',
-        accent_color:       s.accent_color || '#d4f034',
         email_from_name:    f.get('email_from_name') || null,
         email_from_address: f.get('email_from_address') || null,
         email_logo_url:     f.get('email_logo_url') || null,
@@ -1165,12 +1153,7 @@ async function pageSettings() {
       };
       try {
         await api('/settings', {method:'PUT', json:body});
-        State.settings = {...State.settings,
-          email_from_name:    body.email_from_name    || '',
-          email_from_address: body.email_from_address || '',
-          email_logo_url:     body.email_logo_url     || '',
-          email_accent_color: body.email_accent_color || '',
-        };
+        State.settings = await api('/settings');
         toast('Email branding saved');
       } catch(err) { toast(err.message,'err'); }
     };
@@ -1179,8 +1162,11 @@ async function pageSettings() {
   document.getElementById('pw-form').onsubmit = async (e) => {
     e.preventDefault(); const f = new FormData(e.target);
     try {
-      await api('/auth/change-password',{method:'POST',
+      const r = await api('/auth/change-password',{method:'POST',
         json:{current_password:f.get('current_password'),new_password:f.get('new_password')}});
+      // The old sign-in ends with the old password; this is the new one for this browser
+      if (localStorage.getItem('tt_token') === State.token) localStorage.setItem('tt_token', r.access_token);
+      State.token = r.access_token;
       toast('Password updated'); e.target.reset();
     } catch(err) { toast(err.message,'err'); }
   };
@@ -1313,7 +1299,7 @@ async function _loadCustomFieldList() {
         <span class="tag" style="margin-left:6px;font-size:11px">${esc(d.field_type)}</span>
         ${d.required ? `<span class="tag" style="margin-left:4px;font-size:11px;background:var(--accent-muted)">required</span>` : ''}
       </div>
-      <button class="btn btn-ghost btn-sm" onclick="openCustomFieldForm(${d.id},'${esc(d.label)}','${d.field_type}',${d.required})">${icon('edit',13)}</button>
+      <button class="btn btn-ghost btn-sm" onclick="openCustomFieldForm(${d.id},${js(d.label)},'${d.field_type}',${!!d.required})">${icon('edit',13)}</button>
       <button class="btn btn-danger btn-sm" onclick="deleteCustomField(${d.id})">${icon('trash',13)}</button>
     </div>`).join('');
   wrap.innerHTML = `<div style="margin:-4px 0">${rows}</div>`;
@@ -1393,7 +1379,7 @@ async function pageTeam() {
       <td>
         <div style="display:flex;gap:6px">
           <button class="btn btn-ghost btn-sm" onclick="openUserForm(${u.tenant_id},${u.id})">${icon('edit',14)}</button>
-          <button class="btn btn-ghost btn-sm" onclick="openPermEditor(${u.id},'${esc(u.name)}')">${icon('lock',14)}</button>
+          <button class="btn btn-ghost btn-sm" onclick="openPermEditor(${u.id},${js(u.name)})">${icon('lock',14)}</button>
           <button class="btn btn-danger btn-sm" onclick="deleteUser(${u.id},pageTeam)">${icon('trash',14)}</button>
         </div>
       </td>
@@ -1548,124 +1534,6 @@ async function deleteRequest(id) {
   catch(e) { toast(e.message,'err'); }
 }
 
-// ============ BILLING PAGE ============
-async function pageBilling() {
-  const page = document.getElementById('page');
-  page.innerHTML = pageHeader('Plan & Usage', 'MSP') + loading();
-  let status, tiers;
-  try { [status, tiers] = await Promise.all([api('/billing/status'), api('/billing/tiers')]); }
-  catch(e) { toast(e.message,'err'); return; }
-
-  if (!status.saas) {
-    page.innerHTML = pageHeader('Plan & Usage', 'MSP') + `
-      <div class="panel" style="max-width:560px">
-        <div class="panel-head"><h3>Self-hosted installation</h3></div>
-        <div class="panel-body">
-          <p class="muted" style="margin-bottom:14px">
-            You're running Tether on your own infrastructure. There are no asset limits and no billing.
-          </p>
-          <p class="muted">
-            Want the hosted version for your clients?
-            Visit <a href="https://usetether.ca" target="_blank" style="color:var(--accent)">usetether.ca</a>
-            to create a SaaS account.
-          </p>
-        </div>
-      </div>`;
-    return;
-  }
-
-  // Build banner
-  let banner = '';
-  if (status.trial_expired) {
-    banner = `<div class="billing-banner exceeded">${icon('alert',18)}
-      <div><b>Your free trial has expired.</b> Assets are locked — upgrade to continue adding assets.</div>
-      </div>`;
-  } else if (status.tier === 'trial' && status.trial_days_left !== null) {
-    banner = `<div class="billing-banner trial">${icon('alert',18)}
-      <div><b>Free trial — ${status.trial_days_left} day${status.trial_days_left!==1?'s':''} remaining.</b>
-      Upgrade any time to keep full access.</div></div>`;
-  } else if (status.usage_status === 'exceeded') {
-    banner = `<div class="billing-banner exceeded">${icon('alert',18)}
-      <div><b>Asset limit reached.</b> You've used all ${status.asset_limit} assets on your
-      ${status.tier_name} plan. Upgrade to add more.</div></div>`;
-  } else if (status.usage_status === 'warning') {
-    banner = `<div class="billing-banner warn">${icon('alert',18)}
-      <div><b>Approaching your limit.</b> You've used ${status.usage_pct}% of your
-      ${status.asset_limit} asset limit.</div></div>`;
-  }
-
-  // Usage bar
-  const fillClass = status.usage_status === 'exceeded' ? 'exceeded' : status.usage_status === 'warning' ? 'warn' : '';
-  const limitLabel = status.asset_limit ? `${status.total_assets} / ${status.asset_limit}` : `${status.total_assets} (unlimited)`;
-  const pctWidth   = status.asset_limit ? Math.min(100, status.usage_pct) : 0;
-
-  // Tier cards
-  const tierCards = tiers.map(t => `
-    <div class="tier-card ${t.key === status.tier ? 'active' : ''}" onclick="selectTier('${t.key}')">
-      <div class="tc-name">${esc(t.name)}</div>
-      <div class="tc-price">${t.price_cad ? `$${t.price_cad}<small>/mo CAD</small>` : t.key==='enterprise'?'Custom':'Free'}</div>
-      <div class="tc-desc">${esc(t.description)}</div>
-      ${t.key === status.tier ? `<div style="margin-top:10px;font-size:12px;font-weight:600;color:var(--accent-deep)">✓ Current plan</div>` : ''}
-    </div>`).join('');
-
-  page.innerHTML = pageHeader('Plan & Usage', 'MSP') + banner + `
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;max-width:800px">
-      <div class="panel">
-        <div class="panel-head"><h3>Current Usage</h3></div>
-        <div class="panel-body">
-          <div style="margin-bottom:16px">
-            <div style="font-size:13px;color:var(--text-muted);margin-bottom:6px">Managed Assets</div>
-            <div style="font-family:var(--display);font-size:34px;font-weight:700">${status.total_assets}
-              ${status.asset_limit?`<span style="font-size:16px;color:var(--text-muted);font-weight:500"> / ${status.asset_limit}</span>`:''}
-            </div>
-            ${status.asset_limit ? `
-            <div class="usage-bar-track" style="margin-top:10px">
-              <div class="usage-bar-fill ${fillClass}" style="width:${pctWidth}%"></div>
-            </div>
-            <div style="font-size:12px;color:var(--text-muted);margin-top:5px">${status.usage_pct}% used</div>` : ''}
-          </div>
-          <div class="drow"><div class="k">Plan</div><div class="v">${esc(status.tier_name)}</div></div>
-          ${status.trial_days_left !== null ? `<div class="drow"><div class="k">Trial ends</div><div class="v">${status.trial_days_left} days</div></div>` : ''}
-          ${status.billing_email ? `<div class="drow"><div class="k">Billing email</div><div class="v">${esc(status.billing_email)}</div></div>` : ''}
-        </div>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>What's included</h3></div>
-        <div class="panel-body">
-          <div class="drow"><div class="k">Clients</div><div class="v">Unlimited</div></div>
-          <div class="drow"><div class="k">Users</div><div class="v">Unlimited</div></div>
-          <div class="drow"><div class="k">Asset requests</div><div class="v">Included</div></div>
-          <div class="drow"><div class="k">QR labels</div><div class="v">Included</div></div>
-          <div class="drow"><div class="k">CSV import/export</div><div class="v">Included</div></div>
-          <div class="drow"><div class="k">White-label login</div><div class="v">Included</div></div>
-        </div>
-      </div>
-    </div>
-
-    <div style="max-width:800px">
-      <h3 style="font-family:var(--display);font-size:18px;margin:28px 0 4px">Choose a plan</h3>
-      <p class="muted" style="margin-bottom:0;font-size:13px">Unlimited clients and users on every plan. Upgrade or downgrade any time.</p>
-      <div class="tier-grid">${tierCards}</div>
-      <p class="muted" style="margin-top:16px;font-size:12.5px">
-        To upgrade, contact <a href="mailto:billing@usetether.ca" style="color:var(--accent)">billing@usetether.ca</a>
-        or visit <a href="https://usetether.ca/pricing" target="_blank" style="color:var(--accent)">usetether.ca/pricing</a>.
-        Annual billing saves 2 months.
-      </p>
-    </div>`;
-}
-
-function selectTier(key) {
-  // In a real SaaS this would redirect to a Stripe checkout.
-  // For now, show a contact prompt.
-  const msgs = {
-    enterprise: 'For Enterprise pricing, email billing@usetether.ca or call your ATech Solutions account manager.',
-    starter:    'To switch to the Starter plan, email billing@usetether.ca.',
-    growth:     'To switch to the Growth plan, email billing@usetether.ca.',
-    scale:      'To switch to the Scale plan, email billing@usetether.ca.',
-  };
-  toast(msgs[key] || 'Contact billing@usetether.ca to change your plan.');
-}
-
 // ============ USAGE BAR (sidebar) ============
 let _usageCache = null;
 
@@ -1724,18 +1592,18 @@ async function loadStripeConfig() {
 
 async function startCheckout(tier, interval) {
   if (!_stripeConfig?.enabled) {
-    toast('Stripe is not configured on this installation. Contact billing@usetether.ca to upgrade.', 'warn');
+    toast('Stripe is not configured on this installation. Contact info@atechsolutions.org to upgrade.', 'warn');
     return;
   }
-  const btn = document.getElementById(`checkout-${tier}-${interval}`);
+  const btn = document.getElementById(`checkout-${tier}`);
   if (btn) { btn.disabled = true; btn.textContent = 'Redirecting…'; }
 
   try {
-    const r = await api('/stripe/checkout', 'POST', { tier, interval });
+    const r = await api('/stripe/checkout', { method: 'POST', json: { tier, interval } });
     window.location.href = r.checkout_url;
   } catch(err) {
     toast(err.message, 'err');
-    if (btn) { btn.disabled = false; btn.textContent = getCheckoutLabel(tier, interval); }
+    if (btn) { btn.disabled = false; btn.textContent = `Upgrade to ${tier[0].toUpperCase() + tier.slice(1)}`; }
   }
 }
 
@@ -1743,7 +1611,7 @@ async function openCustomerPortal() {
   const btn = document.getElementById('manage-subscription-btn');
   if (btn) { btn.disabled = true; btn.textContent = 'Opening…'; }
   try {
-    const r = await api('/stripe/portal', 'POST', {});
+    const r = await api('/stripe/portal', { method: 'POST', json: {} });
     window.location.href = r.portal_url;
   } catch(err) {
     toast(err.message, 'err');
@@ -1751,14 +1619,11 @@ async function openCustomerPortal() {
   }
 }
 
-function getCheckoutLabel(tier, interval) {
-  return `Upgrade to ${tier.charAt(0).toUpperCase()+tier.slice(1)} (${interval})`;
-}
-
 // Enhanced billing page with Stripe integration
 async function pageBillingStripe() {
   const page = document.getElementById('page');
   page.innerHTML = pageHeader('Plan & Usage', 'MSP') + loading();
+  currentBillingInterval = 'monthly';   // the page starts with the monthly prices
 
   let status, tiers, stripeConf, subDetails;
   try {
@@ -1812,13 +1677,13 @@ async function pageBillingStripe() {
   let subBlock = '';
   if (subDetails?.has_subscription) {
     const cancelNote = subDetails.cancel_at_period_end
-      ? `<span style="color:var(--amber)"> · Cancels ${subDetails.current_period_end}</span>` : '';
+      ? `<span style="color:var(--amber)"> · Cancels ${fmtDate(subDetails.current_period_end)}</span>` : '';
     subBlock = `
       <div class="panel" style="margin-bottom:18px">
         <div class="panel-head"><h3>Active subscription</h3></div>
         <div class="panel-body">
           <div class="drow"><div class="k">Plan</div><div class="v">${esc(status.tier_name)} (${esc(subDetails.billing_interval)})</div></div>
-          <div class="drow"><div class="k">Renews</div><div class="v">${esc(subDetails.current_period_end || '—')}${cancelNote}</div></div>
+          <div class="drow"><div class="k">Renews</div><div class="v">${subDetails.cancel_at_period_end ? '—' : fmtDate(subDetails.current_period_end)}${cancelNote}</div></div>
           <div class="drow"><div class="k">Status</div><div class="v">${esc(subDetails.status || '—')}</div></div>
           <div style="margin-top:14px">
             <button id="manage-subscription-btn" class="btn btn-ghost" onclick="openCustomerPortal()">
@@ -1861,12 +1726,12 @@ async function pageBillingStripe() {
     const ctaHtml = isCurrent
       ? `<div style="margin-top:10px;font-size:12px;font-weight:600;color:var(--accent-deep)">✓ Current plan</div>`
       : stripeConf.enabled
-        ? `<button id="checkout-${t.key}-monthly" class="btn btn-ghost" style="margin-top:12px;width:100%;justify-content:center"
+        ? `<button id="checkout-${t.key}" class="btn btn-ghost" style="margin-top:12px;width:100%;justify-content:center"
              onclick="startCheckoutCurrent('${t.key}')">
              Upgrade to ${esc(t.name)}
            </button>`
         : `<div style="margin-top:10px;font-size:12px;color:var(--text-muted)">
-             Email <a href="mailto:billing@usetether.ca" style="color:var(--accent)">billing@usetether.ca</a> to upgrade
+             Email <a href="mailto:info@atechsolutions.org" style="color:var(--accent)">info@atechsolutions.org</a> to upgrade
            </div>`;
 
     return `
@@ -1914,7 +1779,7 @@ async function pageBillingStripe() {
 
     <p class="muted" style="margin-top:16px;font-size:12.5px">
       Need Enterprise or have questions?
-      <a href="mailto:billing@usetether.ca" style="color:var(--accent)">billing@usetether.ca</a>
+      <a href="mailto:info@atechsolutions.org" style="color:var(--accent)">info@atechsolutions.org</a>
       · Annual billing saves 2 months.
     </p>`;
 }
@@ -1937,15 +1802,6 @@ function setBillingInterval(interval) {
   }
   document.querySelectorAll('.monthly-price').forEach(el => el.style.display = interval === 'monthly' ? '' : 'none');
   document.querySelectorAll('.annual-price').forEach(el => el.style.display  = interval === 'annual'  ? '' : 'none');
-
-  // Update checkout button labels
-  ['starter','growth','scale'].forEach(tier => {
-    const btn = document.getElementById(`checkout-${tier}-monthly`);
-    if (btn) {
-      btn.id = `checkout-${tier}-${interval}`;
-      btn.onclick = () => startCheckout(tier, interval);
-    }
-  });
 }
 
 // ============ SYSTEM STATUS / ADMIN PAGE ============
@@ -2038,7 +1894,7 @@ async function runBackupNow() {
   const out = document.getElementById('backup-output');
   if (out) out.innerHTML = '<div class="muted" style="margin-top:12px">Running backup…</div>';
   try {
-    const r = await api('/admin/backup/run', 'POST', {});
+    const r = await api('/admin/backup/run', { method: 'POST', json: {} });
     if (out) out.innerHTML = `<div style="margin-top:12px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:8px;font-size:13px">
       <div style="color:var(--emerald);font-weight:600;margin-bottom:6px">Backup complete</div>
       <div class="drow"><div class="k">File</div><div class="v"><code>${esc(r.file)}</code></div></div>
@@ -2075,7 +1931,7 @@ async function listBackups() {
 
 async function triggerWarrantyAlerts() {
   try {
-    const r = await api('/admin/alerts/warranty', 'POST', {});
+    const r = await api('/admin/alerts/warranty', { method: 'POST', json: {} });
     toast(`Warranty alerts sent. Assets in window: ${r.assets_in_window}`);
   } catch(e) { toast(e.message, 'err'); }
 }
@@ -2092,12 +1948,12 @@ async function pageAuditLog() {
       <div>
         <label class="form-label">Action filter</label>
         <input id="af-action" class="form-input" style="width:200px" placeholder="e.g. asset.create"
-          oninput="_auditFilters.action=this.value;_auditFilters.offset=0;_loadAuditLog()">
+          oninput="_auditFilter('action', this.value)">
       </div>
       <div>
         <label class="form-label">Tenant ID</label>
         <input id="af-tenant" class="form-input" style="width:120px" type="number" placeholder="All"
-          oninput="_auditFilters.tenant_id=this.value;_auditFilters.offset=0;_loadAuditLog()">
+          oninput="_auditFilter('tenant_id', this.value)">
       </div>
       <button class="btn btn-ghost btn-sm" onclick="exportAuditLog()">Export CSV</button>
     </div>
@@ -2105,16 +1961,27 @@ async function pageAuditLog() {
   await _loadAuditLog();
 }
 
+let _auditTimer = null, _auditCall = 0;
+function _auditFilter(key, value) {
+  _auditFilters[key] = value;
+  _auditFilters.offset = 0;
+  clearTimeout(_auditTimer);
+  _auditTimer = setTimeout(_loadAuditLog, 250);
+}
+function _auditPage(offset) { _auditFilters.offset = offset; _loadAuditLog(); }
+
 async function _loadAuditLog() {
   const wrap = document.getElementById('audit-table-wrap');
   if (!wrap) return;
+  const call = ++_auditCall;
   wrap.innerHTML = loading();
   const p = new URLSearchParams({ limit: _auditFilters.limit, offset: _auditFilters.offset });
   if (_auditFilters.action)    p.set('action', _auditFilters.action);
   if (_auditFilters.tenant_id) p.set('tenant_id', _auditFilters.tenant_id);
   let data;
   try { data = await api('/admin/audit?' + p); }
-  catch(e) { wrap.innerHTML = `<div style="color:var(--red)">${esc(e.message)}</div>`; return; }
+  catch(e) { if (call === _auditCall) wrap.innerHTML = `<div style="color:var(--red)">${esc(e.message)}</div>`; return; }
+  if (call !== _auditCall) return;   // the filter has changed since
 
   if (!data.items.length) {
     wrap.innerHTML = '<div class="muted">No audit entries found.</div>';
@@ -2123,7 +1990,7 @@ async function _loadAuditLog() {
 
   const rows = data.items.map(e => `
     <tr class="audit-row" onclick="_toggleAuditDetail(this)">
-      <td style="white-space:nowrap;font-size:12px;color:var(--text-muted)">${esc(e.timestamp.replace('T',' ').replace('Z',''))}</td>
+      <td style="white-space:nowrap;font-size:12px;color:var(--text-muted)">${fmtDateTime(e.timestamp)}</td>
       <td>${esc(e.actor_email || '—')}</td>
       <td>${esc(e.tenant_name || '—')}</td>
       <td><code style="font-size:12px">${esc(e.action)}</code></td>
@@ -2142,10 +2009,10 @@ async function _loadAuditLog() {
   const pagBar = totalPages > 1 ? `
     <div class="pagination">
       <button class="btn btn-ghost btn-sm" ${curPage <= 1 ? 'disabled' : ''}
-        onclick="_auditFilters.offset=${(curPage-2)*data.limit};_loadAuditLog()">← Prev</button>
+        onclick="_auditPage(${(curPage-2)*data.limit})">← Prev</button>
       <span class="page-info">Page ${curPage} of ${totalPages} (${data.total} entries)</span>
       <button class="btn btn-ghost btn-sm" ${curPage >= totalPages ? 'disabled' : ''}
-        onclick="_auditFilters.offset=${curPage*data.limit};_loadAuditLog()">Next →</button>
+        onclick="_auditPage(${curPage*data.limit})">Next →</button>
     </div>` : `<div class="muted" style="margin-top:8px;font-size:12.5px">${data.total} entries</div>`;
 
   wrap.innerHTML = `
@@ -2167,19 +2034,7 @@ async function exportAuditLog() {
   const p = new URLSearchParams();
   if (_auditFilters.action)    p.set('action', _auditFilters.action);
   if (_auditFilters.tenant_id) p.set('tenant_id', _auditFilters.tenant_id);
-  const url = `/api/admin/audit/export?${p}`;
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'audit-log.csv';
-  // Attach auth header via fetch + blob for JWT-authenticated downloads
-  try {
-    const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + State.token } });
-    if (!resp.ok) throw new Error('Export failed');
-    const blob = await resp.blob();
-    a.href = URL.createObjectURL(blob);
-    a.click();
-    URL.revokeObjectURL(a.href);
-  } catch(e) { toast(e.message, 'err'); }
+  await downloadFile(`/admin/audit/export?${p}`, 'audit-log.csv');
 }
 
 // ── Reports ───────────────────────────────────────────────────────────────────
@@ -2187,6 +2042,19 @@ async function exportAuditLog() {
 let _reportDays = 90;
 
 // ── Reports sub-nav helper ────────────────────────────────────────────────────
+
+// Clients can use different currencies. The server lists the ones in a report: with more than
+// one, totals are shown without a currency sign and with this warning.
+function _reportCurrency(data) {
+  const list = data?.currencies || [];
+  return list.length > 1 ? '' : list[0] || State.settings.currency;
+}
+function _currencyNote(data) {
+  const list = data?.currencies || [];
+  return list.length > 1 ? `<div class="billing-banner warn" style="margin-bottom:18px">${icon('alert',18)}
+    <div>The clients use different currencies (${list.map(esc).join(', ')}). Totals on this page add the amounts up
+    without converting them.</div></div>` : '';
+}
 
 function _reportsNav(active) {
   const tabs = [
@@ -2206,19 +2074,7 @@ async function _downloadReport(type, menuId) {
   if (menuId) { const m = document.getElementById(menuId); if (m) m.style.display = 'none'; }
   const p = new URLSearchParams({ report_type: type });
   if (type === 'warranty') p.set('days', _reportDays);
-  const url = `/api/reports/export?${p}`;
-  try {
-    const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + State.token } });
-    if (!resp.ok) throw new Error('Export failed');
-    const blob = await resp.blob();
-    const cd = resp.headers.get('content-disposition') || '';
-    const fname = (cd.match(/filename=([^;]+)/) || [])[1] || `tether-report-${type}.csv`;
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = fname;
-    a.click();
-    URL.revokeObjectURL(a.href);
-  } catch(e) { toast(e.message, 'err'); }
+  await downloadFile(`/reports/export?${p}`, `tether-report-${type}.csv`);
 }
 
 // ── Reports Overview ──────────────────────────────────────────────────────────
@@ -2235,6 +2091,8 @@ async function pageReports() {
       api('/reports/depreciation').catch(() => null),
     ]);
   } catch(e) { page.innerHTML += `<p style="color:var(--red)">${esc(e.message)}</p>`; return; }
+
+  if (!page.isConnected) return;   // another page was opened meanwhile
 
   const s = statusData.summary;
   const STATUS_COLORS = {
@@ -2265,14 +2123,14 @@ async function pageReports() {
       <div class="panel" style="margin:0">
         <div class="panel-body" style="text-align:center;padding:18px 12px">
           <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">Total Value</div>
-          <div style="font-size:32px;font-weight:800;color:var(--accent)">${money(totalValue)}</div>
+          <div style="font-size:32px;font-weight:800;color:var(--accent)">${money(totalValue, _reportCurrency(valueData))}</div>
         </div>
       </div>
       ${depSummary ? `
       <div class="panel" style="margin:0">
         <div class="panel-body" style="text-align:center;padding:18px 12px">
           <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">Book Value</div>
-          <div style="font-size:32px;font-weight:800;color:var(--emerald)">${money(depSummary.total_current_value)}</div>
+          <div style="font-size:32px;font-weight:800;color:var(--emerald)">${money(depSummary.total_current_value, _reportCurrency(deprData))}</div>
         </div>
       </div>` : ''}
     </div>`;
@@ -2308,7 +2166,7 @@ async function pageReports() {
       </div>
     </div>`).join('');
 
-  page.innerHTML = pageHeader('Reports') + _reportsNav('reports') + statCards + `
+  page.innerHTML = pageHeader('Reports') + _reportsNav('reports') + _currencyNote(valueData) + statCards + `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:24px">
       <div class="panel" style="margin:0">
         <div class="panel-head"><h3>Assets by Status</h3></div>
@@ -2363,7 +2221,7 @@ async function pageReports() {
         plugins: { legend: { display: false } },
         scales: {
           x: {
-            ticks: { color: '#9ca3af', callback: v => money(v) },
+            ticks: { color: '#9ca3af', callback: v => money(v, _reportCurrency(valueData)) },
             grid: { color: '#ffffff10' },
           },
           y: { ticks: { color: '#9ca3af' }, grid: { display: false } },
@@ -2378,6 +2236,8 @@ async function pageReports() {
 
 // ── Warranty Report page ──────────────────────────────────────────────────────
 
+function _setReportDays(days) { _reportDays = days; pageReportWarranty(); }
+
 async function pageReportWarranty() {
   const page = document.getElementById('page');
   page.innerHTML = pageHeader('Warranty Report',null,
@@ -2386,7 +2246,7 @@ async function pageReportWarranty() {
 
   const dayOpts = [30,60,90,180].map(d =>
     `<button class="btn btn-sm ${d===_reportDays?'btn-accent':'btn-ghost'}"
-       onclick="_reportDays=${d};pageReportWarranty()">${d}d</button>`).join('');
+       onclick="_setReportDays(${d})">${d}d</button>`).join('');
 
   let items;
   try { items = await api(`/reports/warranty?days=${_reportDays}`); }
@@ -2407,7 +2267,7 @@ async function pageReportWarranty() {
       <td>${esc(w.location_name||'—')}</td>
       <td>${w.warranty_expiry ? fmtDate(w.warranty_expiry) : '—'}</td>
       <td><span class="${urgent?'badge retired':warn?'badge maintenance':'badge available'}">${d != null ? d+'d' : '—'}</span></td>
-      <td>${w.purchase_cost != null ? money(w.purchase_cost) : '—'}</td>
+      <td>${money(w.purchase_cost, w.currency)}</td>
     </tr>`;
   }).join('');
 
@@ -2463,13 +2323,14 @@ async function pageReportValue() {
   try { data = await api('/reports/value'); }
   catch(e) { page.innerHTML += `<p style="color:var(--red)">${esc(e.message)}</p>`; return; }
 
+  const cur = _reportCurrency(data);
   const catRows = data.by_category.map(c => {
     const pct = data.total_value > 0 ? (c.total_value / data.total_value * 100).toFixed(1) : 0;
     return `<tr>
       <td>${esc(c.category_name)}</td>
       <td>${c.count}</td>
-      <td style="font-weight:600">${money(c.total_value)}</td>
-      <td class="muted">${money(c.avg_value)}</td>
+      <td style="font-weight:600">${money(c.total_value, cur)}</td>
+      <td class="muted">${money(c.avg_value, cur)}</td>
       <td style="width:120px">
         <div style="display:flex;align-items:center;gap:8px">
           <div style="flex:1;height:6px;background:var(--border);border-radius:3px;overflow:hidden">
@@ -2486,7 +2347,7 @@ async function pageReportValue() {
     <td><span class="tag">${esc(a.asset_tag)}</span></td>
     <td>${esc(a.name)}</td>
     ${isMSP() ? `<td class="muted">${esc(a.tenant_name||'—')}</td>` : ''}
-    <td style="font-weight:600">${money(a.purchase_cost)}</td>
+    <td style="font-weight:600">${money(a.purchase_cost, a.currency)}</td>
   </tr>`).join('');
 
   const tenantPanel = data.by_tenant?.length ? `
@@ -2498,7 +2359,7 @@ async function pageReportValue() {
             <thead><tr><th>Tenant</th><th>Assets</th><th>Total Value</th></tr></thead>
             <tbody>${data.by_tenant.map(t=>`<tr>
               <td>${esc(t.tenant_name)}</td><td>${t.count}</td>
-              <td style="font-weight:600">${money(t.total_value)}</td>
+              <td style="font-weight:600">${money(t.total_value, t.currency)}</td>
             </tr>`).join('')}</tbody>
           </table>
         </div>
@@ -2507,11 +2368,11 @@ async function pageReportValue() {
 
   page.innerHTML = pageHeader('Value Report', null,
     `<button class="btn btn-ghost btn-sm" onclick="_downloadReport('value')">${icon('download',14)} CSV</button>`)
-    + _reportsNav('reports-value') + `
+    + _reportsNav('reports-value') + _currencyNote(data) + `
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:24px">
       <div class="panel" style="margin:0"><div class="panel-body" style="text-align:center;padding:20px 12px">
         <div class="muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Total Portfolio Value</div>
-        <div style="font-size:34px;font-weight:800;color:var(--accent)">${money(data.total_value)}</div>
+        <div style="font-size:34px;font-weight:800;color:var(--accent)">${money(data.total_value, cur)}</div>
       </div></div>
       <div class="panel" style="margin:0"><div class="panel-body" style="text-align:center;padding:20px 12px">
         <div class="muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Categories</div>
@@ -2561,7 +2422,7 @@ async function pageReportDepreciation() {
   try { data = await api('/reports/depreciation'); }
   catch(e) { page.innerHTML += `<p style="color:var(--red)">${esc(e.message)}</p>`; return; }
 
-  const s = data.summary;
+  const s = data.summary, cur = _reportCurrency(data);
   const lostPct = s.total_purchase_value > 0
     ? Math.round(s.total_depreciated / s.total_purchase_value * 100) : 0;
 
@@ -2572,8 +2433,8 @@ async function pageReportDepreciation() {
         ${i.fully_depreciated?'<span class="badge retired" style="font-size:11px;margin-left:4px">Fully depreciated</span>':''}</td>
       <td>${esc(i.name)}</td>
       <td class="muted">${esc(i.category_name||'—')}</td>
-      <td>${money(i.purchase_cost)}</td>
-      <td style="font-weight:600;${i.fully_depreciated?'color:var(--text-muted)':''}">${money(i.current_value)}</td>
+      <td>${money(i.purchase_cost, i.currency)}</td>
+      <td style="font-weight:600;${i.fully_depreciated?'color:var(--text-muted)':''}">${money(i.current_value, i.currency)}</td>
       <td>
         <div style="display:flex;align-items:center;gap:8px">
           <div style="width:72px;height:6px;background:var(--border);border-radius:3px;overflow:hidden">
@@ -2589,19 +2450,19 @@ async function pageReportDepreciation() {
 
   page.innerHTML = pageHeader('Depreciation Report', null,
     `<button class="btn btn-ghost btn-sm" onclick="_downloadDepreciationReport()">${icon('download',14)} CSV</button>`)
-    + _reportsNav('reports-depreciation') + `
+    + _reportsNav('reports-depreciation') + _currencyNote(data) + `
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:24px">
       <div class="panel" style="margin:0"><div class="panel-body" style="text-align:center;padding:18px 12px">
         <div class="muted" style="font-size:11px;text-transform:uppercase;margin-bottom:6px">Purchase Value</div>
-        <div style="font-size:26px;font-weight:700">${money(s.total_purchase_value)}</div>
+        <div style="font-size:26px;font-weight:700">${money(s.total_purchase_value, cur)}</div>
       </div></div>
       <div class="panel" style="margin:0"><div class="panel-body" style="text-align:center;padding:18px 12px">
         <div class="muted" style="font-size:11px;text-transform:uppercase;margin-bottom:6px">Current Book Value</div>
-        <div style="font-size:26px;font-weight:700;color:var(--emerald)">${money(s.total_current_value)}</div>
+        <div style="font-size:26px;font-weight:700;color:var(--emerald)">${money(s.total_current_value, cur)}</div>
       </div></div>
       <div class="panel" style="margin:0"><div class="panel-body" style="text-align:center;padding:18px 12px">
         <div class="muted" style="font-size:11px;text-transform:uppercase;margin-bottom:6px">Total Depreciated</div>
-        <div style="font-size:26px;font-weight:700;color:var(--amber)">${money(s.total_depreciated)} <span style="font-size:14px">(${lostPct}%)</span></div>
+        <div style="font-size:26px;font-weight:700;color:var(--amber)">${money(s.total_depreciated, cur)} <span style="font-size:14px">(${lostPct}%)</span></div>
       </div></div>
       <div class="panel" style="margin:0"><div class="panel-body" style="text-align:center;padding:18px 12px">
         <div class="muted" style="font-size:11px;text-transform:uppercase;margin-bottom:6px">Fully Depreciated</div>
@@ -2659,7 +2520,7 @@ async function pageReportsAge() {
             <table class="data-table">
               <thead><tr><th>Tag</th><th>Name</th><th>Purchase Date</th><th>Age</th><th>Status</th><th>Category</th></tr></thead>
               <tbody>${b.assets.map(a => `
-                <tr onclick="navigate('asset-detail',${a.id})" style="cursor:pointer">
+                <tr onclick="navigate('asset',${a.id})" style="cursor:pointer">
                   <td><span class="tag">${esc(a.asset_tag)}</span></td>
                   <td>${esc(a.name)}</td>
                   <td>${fmtDate(a.purchase_date)}</td>
@@ -2692,35 +2553,11 @@ async function pageReportsAge() {
 }
 
 async function _downloadDepSchedule(assetId) {
-  const url = `/api/reports/depreciation/schedule/${assetId}/export`;
-  try {
-    const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + State.token } });
-    if (!resp.ok) throw new Error('Export failed');
-    const blob = await resp.blob();
-    const cd = resp.headers.get('content-disposition') || '';
-    const fname = (cd.match(/filename=([^;]+)/) || [])[1] || `tether-depreciation-${assetId}.csv`;
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = fname;
-    a.click();
-    URL.revokeObjectURL(a.href);
-  } catch(e) { toast(e.message, 'err'); }
+  await downloadFile(`/reports/depreciation/schedule/${assetId}/export`, `tether-depreciation-${assetId}.csv`);
 }
 
 async function _downloadAgeReport() {
-  const url = '/api/reports/age/export';
-  try {
-    const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + State.token } });
-    if (!resp.ok) throw new Error('Export failed');
-    const blob = await resp.blob();
-    const cd = resp.headers.get('content-disposition') || '';
-    const fname = (cd.match(/filename=([^;]+)/) || [])[1] || 'tether-report-age.csv';
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = fname;
-    a.click();
-    URL.revokeObjectURL(a.href);
-  } catch(e) { toast(e.message, 'err'); }
+  await downloadFile('/reports/age/export', 'tether-report-age.csv');
 }
 
 // ── Depreciation helpers ──────────────────────────────────────────────────────
@@ -2799,7 +2636,7 @@ function _renderCustomFieldsPanel(cfs, assetId) {
 }
 
 function _downloadDepreciationReport() {
-  window.location.href = '/api/reports/depreciation/export';
+  return downloadFile('/reports/depreciation/export', 'tether-report-depreciation.csv');
 }
 
 // ── Software Licences ─────────────────────────────────────────────────────────
@@ -2843,7 +2680,6 @@ async function pageLicences() {
     return;
   }
 
-  const today = new Date();
   const rows = licences.map(l => {
     const pct = l.total_seats ? Math.round(l.seats_used / l.total_seats * 100) : null;
     const barColor = pct === null ? 'var(--indigo)' : pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--amber)' : 'var(--emerald)';
@@ -2858,7 +2694,7 @@ async function pageLicences() {
 
     let expiryHtml = '<span class="muted">—</span>';
     if (l.expiry_date) {
-      const days = Math.ceil((new Date(l.expiry_date) - today) / 86400000);
+      const days = daysUntil(l.expiry_date);
       const color = days < 0 ? 'var(--red)' : days <= 30 ? 'var(--amber)' : '';
       expiryHtml = color
         ? `<span style="color:${color};font-weight:600">${fmtDate(l.expiry_date)}</span>`
@@ -2937,7 +2773,7 @@ async function openLicenceForm(id = null) {
           <input id="lic-key-input" name="licence_key" type="password" value="${esc(l.licence_key||'')}"
             style="flex:1" placeholder="xxxx-xxxx-xxxx-xxxx">
           <button type="button" class="btn btn-ghost btn-sm"
-            onclick="document.getElementById('lic-key-input').type=document.getElementById('lic-key-input').type==='password'?'text':'password'">
+            onclick="_toggleSecret('lic-key-input')">
             ${icon('eye',14)}</button>
         </div>
       </div>
@@ -2974,14 +2810,18 @@ async function openLicenceForm(id = null) {
   };
 }
 
+function _toggleSecret(inputId) {
+  const input = document.getElementById(inputId);
+  if (input) input.type = input.type === 'password' ? 'text' : 'password';
+}
+
 async function viewLicence(id) {
   let lic;
   try { lic = await api(`/licences/${id}`); } catch(e) { toast(e.message,'err'); return; }
 
-  const today = new Date();
   let expiryHtml = '—';
   if (lic.expiry_date) {
-    const days = Math.ceil((new Date(lic.expiry_date) - today) / 86400000);
+    const days = daysUntil(lic.expiry_date);
     const color = days < 0 ? 'var(--red)' : days <= 30 ? 'var(--amber)' : '';
     expiryHtml = color
       ? `<span style="color:${color};font-weight:600">${fmtDate(lic.expiry_date)} (${days}d)</span>`
@@ -3037,7 +2877,7 @@ async function viewLicence(id) {
         : '<p class="muted">No seats assigned yet.</p>'}
     </div>
     <div class="modal-foot">
-      <button class="btn btn-ghost" onclick="openLicenceForm(${id});closeModal=()=>{}">Edit</button>
+      <button class="btn btn-ghost" onclick="openLicenceForm(${id})">Edit</button>
       <button class="btn btn-ghost" onclick="closeModal()">Close</button>
     </div>`, true);
 }
@@ -3045,9 +2885,7 @@ async function viewLicence(id) {
 async function openAssignModal(licId) {
   let employees = [], assets = [];
   try {
-    let [empsResp, assetsResp] = await Promise.all([api('/employees'), api('/assets?limit=200')]);
-    employees = empsResp.items ?? empsResp;
-    assets = assetsResp.items ?? assetsResp;
+    [employees, assets] = await Promise.all([apiAll('/employees'), apiAll('/assets')]);
   } catch(e) { toast(e.message,'err'); return; }
 
   const empOpts = employees.map(e =>
@@ -3177,7 +3015,9 @@ async function pageActivity() {
   await _actLoad(true);
 }
 
+let _actCall = 0;
 async function _actLoad(reset = false) {
+  const call = ++_actCall;
   if (reset) _actOffset = 0;
   const feed = document.getElementById('act-feed');
   if (!feed) return;
@@ -3189,9 +3029,11 @@ async function _actLoad(reset = false) {
 
   let data;
   try { data = await api('/assets/activity?' + qs); }
-  catch(e) { feed.innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`; return; }
+  catch(e) { if (call === _actCall) feed.innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`; return; }
+  if (call !== _actCall) return;   // the filter has changed since
+  const hasMore = data.offset + _ACT_LIMIT < data.total;
 
-  // client-side search filter on already-fetched items
+  // The search looks at the events loaded so far; "Load more" searches further back
   const term = _actSearch.toLowerCase();
   const items = term
     ? data.items.filter(i =>
@@ -3201,11 +3043,11 @@ async function _actLoad(reset = false) {
 
   if (reset) feed.innerHTML = '';
 
-  if (!items.length && _actOffset === 0) {
+  if (!items.length && _actOffset === 0 && !hasMore) {
     feed.innerHTML = `
       <div class="empty" style="padding:60px 0">
         ${icon('activity', 44)}
-        <h3>No activity yet</h3>
+        <h3>${term || _actFilter || _actDateFrom || _actDateTo ? 'Nothing found' : 'No activity yet'}</h3>
         <p>Activity appears here when assets are checked out, checked in, or modified.</p>
       </div>`;
     return;
@@ -3263,7 +3105,6 @@ async function _actLoad(reset = false) {
   frag.appendChild(list);
 
   // Load More button if there may be more pages
-  const hasMore = data.offset + _ACT_LIMIT < data.total;
   if (hasMore) {
     const moreBtn = document.createElement('div');
     moreBtn.id = 'act-load-more';

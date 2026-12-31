@@ -7,12 +7,12 @@ from pydantic import BaseModel
 
 from db.database import get_db
 from models.models import AssetRequest, User, Tenant
-from security import get_current_user, CurrentUser, get_tenant_id
+from security import get_current_user, CurrentUser, get_tenant_id, app_url
 
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-APP_URL     = os.environ.get("APP_URL", "https://usetether.ca")
+APP_URL     = app_url()
 BASE_DOMAIN = os.environ.get("BASE_DOMAIN", "localhost")
 
 PRIORITIES = ["low", "normal", "high", "urgent"]
@@ -58,6 +58,8 @@ def create_request(body: RequestIn, db: Session = Depends(get_db),
     cu.require("assets.view")
     if tenant_id is None:
         raise HTTPException(400, "Must be in a tenant context to submit a request")
+    if body.priority not in PRIORITIES:
+        raise HTTPException(400, f"Priority must be one of: {PRIORITIES}")
     r = AssetRequest(
         tenant_id=tenant_id,
         requested_by_id=cu.id,
@@ -185,5 +187,7 @@ def delete_request(rid: int, db: Session = Depends(get_db),
     if not r: raise HTTPException(404, "Request not found")
     if not cu.is_msp_staff and r.tenant_id != cu.tenant_id:
         raise HTTPException(403, "Not authorised")
+    if not cu.is_msp_staff and r.requested_by_id != cu.id:
+        cu.require("assets.edit")       # somebody else's request
     db.delete(r); db.commit()
     return {"ok": True}

@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from db.database import init_db, get_db
 from models.models import Tenant, TenantDomain
 from schemas.schemas import SettingsIn
+from db.cleanup import UPLOADS_DIR
 from security import get_current_user, CurrentUser, get_tenant_id, resolve_tenant_slug
 from routers import assets, categories, locations, users, dashboard, auth
 from routers import tenants as tenants_router
@@ -70,7 +71,7 @@ async def lifespan(app: FastAPI):
         task.cancel()
 
 
-app = FastAPI(title="Tether", version="3.0.0", lifespan=lifespan)
+app = FastAPI(title="Tether", version="3.1.0", lifespan=lifespan)
 
 # ── Security headers ──────────────────────────────────────────────────────────
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -190,7 +191,7 @@ def public_demo_info():
             "slug":     "acme",
         },
         "msp": {
-            "email":    "demo-msp@usetether.ca",
+            "email":    "demo-msp@tether.demo",
             "password": _demo_password("DEMO_MSP_PASSWORD", "msp"),
         },
     }
@@ -206,6 +207,7 @@ def get_settings(db: Session = Depends(get_db),
                 "logo_url": "", "accent_color": "#d4f034", "mode": "msp"}
     t = db.query(Tenant).get(tenant_id)
     if not t: raise HTTPException(404, "Tenant not found")
+    can_manage = cu.can("settings.manage")
     return {"name": t.name, "currency": t.currency,
             "logo_url": t.logo_url, "accent_color": t.accent_color, "mode": "tenant",
             "email_from_name": t.email_from_name or "",
@@ -213,8 +215,10 @@ def get_settings(db: Session = Depends(get_db),
             "email_logo_url": t.email_logo_url or "",
             "email_accent_color": t.email_accent_color or "",
             "asset_tag_prefix": t.asset_tag_prefix or "",
-            "webhook_url": t.webhook_url or "",
-            "webhook_secret": t.webhook_secret or ""}
+            # Never send the secret back; only say that there is one.
+            "webhook_url": (t.webhook_url or "") if can_manage else "",
+            "webhook_secret": "",
+            "webhook_secret_set": bool(t.webhook_secret) if can_manage else False}
 
 
 @app.put("/api/settings")
@@ -225,15 +229,28 @@ def update_settings(body: SettingsIn, db: Session = Depends(get_db),
     if tenant_id is None: raise HTTPException(400, "Specify a tenant")
     t = db.query(Tenant).get(tenant_id)
     if not t: raise HTTPException(404, "Tenant not found")
-    t.name = body.name; t.currency = body.currency
-    t.logo_url = body.logo_url; t.accent_color = body.accent_color
-    t.email_from_name = body.email_from_name or None
-    t.email_from_address = body.email_from_address or None
-    t.email_logo_url = body.email_logo_url or None
-    t.email_accent_color = body.email_accent_color or None
-    t.asset_tag_prefix = (body.asset_tag_prefix or "").strip().upper() or None
-    t.webhook_url = (body.webhook_url or "").strip() or None
-    t.webhook_secret = (body.webhook_secret or "").strip() or None
+    sent = {k: (v or "").strip() for k, v in body.model_dump(exclude_unset=True).items()}
+    if sent.get("webhook_url"):
+        from webhook_service import check_url
+        try:
+            check_url(sent["webhook_url"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    for key in ("name", "currency", "accent_color"):
+        if sent.get(key):
+            setattr(t, key, sent[key])
+    if "logo_url" in sent:
+        t.logo_url = sent["logo_url"]
+    for key in ("email_from_name", "email_from_address", "email_logo_url",
+                "email_accent_color", "webhook_url"):
+        if key in sent:
+            setattr(t, key, sent[key] or None)
+    if "asset_tag_prefix" in sent:
+        t.asset_tag_prefix = sent["asset_tag_prefix"].upper() or None
+    if sent.get("webhook_secret"):          # empty = keep the current one
+        t.webhook_secret = sent["webhook_secret"]
+    if not t.webhook_url:                   # removing the address removes the secret too
+        t.webhook_secret = None
     db.commit()
     return {"ok": True}
 
@@ -260,9 +277,17 @@ if os.environ.get("DEPLOYMENT_MODE") == "demo":
     app.include_router(demo_router.router, prefix="/api/admin", tags=["demo"])
 
 # ── Uploaded asset photos ─────────────────────────────────────────────────────
-_UPLOADS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "uploads")
-os.makedirs(_UPLOADS_DIR, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=_UPLOADS_DIR), name="uploads")
+# They live in TETHER_DATA (the Docker volume). Older versions wrote them next to the
+# code, where an update of the container threw them away: copy what is still there.
+os.makedirs(UPLOADS_DIR, exist_ok=True)
+_OLD_UPLOADS_DIR = os.path.join(BASE_DIR, "data", "uploads")
+if os.path.isdir(_OLD_UPLOADS_DIR) and os.path.realpath(_OLD_UPLOADS_DIR) != os.path.realpath(UPLOADS_DIR):
+    import shutil
+    for _name in os.listdir(_OLD_UPLOADS_DIR):
+        _src, _dst = os.path.join(_OLD_UPLOADS_DIR, _name), os.path.join(UPLOADS_DIR, _name)
+        if os.path.isfile(_src) and not os.path.exists(_dst):
+            shutil.copy2(_src, _dst)
+app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
 
 # ── Frontend SPA ──────────────────────────────────────────────────────────────
 app.mount("/static", StaticFiles(directory=os.path.join(FRONTEND_DIR, "static")), name="static")
@@ -272,4 +297,7 @@ INDEX_HTML = os.path.join(FRONTEND_DIR, "templates", "index.html")
 @app.get("/")
 @app.get("/{full_path:path}")
 async def serve_frontend(full_path: str = ""):
+    if full_path == "api" or full_path.startswith("api/"):
+        # Without this a wrong API address answers "200 OK" with the web page.
+        raise HTTPException(404, "Not found")
     return FileResponse(INDEX_HTML)

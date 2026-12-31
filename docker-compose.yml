@@ -38,13 +38,14 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      # APP_BIND=127.0.0.1 when a reverse proxy on this machine is the only way in
+      - "${APP_BIND:-0.0.0.0}:${APP_PORT:-8000}:8000"
     volumes:
       - tether_data:/data
     environment:
       # Core
       - SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set}
-      - BASE_DOMAIN=${BASE_DOMAIN:-usetether.ca}
+      - BASE_DOMAIN=${BASE_DOMAIN:-localhost}
       - DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-selfhosted}
       - RATE_LIMIT_REDIS_URL=${RATE_LIMIT_REDIS_URL:-redis://redis:6379/0}
       # Database — connects to the MariaDB service above
@@ -60,6 +61,57 @@ services:
       # Demo tenant (first run only)
       - DEFAULT_TENANT_SLUG=${DEFAULT_TENANT_SLUG:-demo}
       - DEFAULT_TENANT_NAME=${DEFAULT_TENANT_NAME:-Demo Client}
+      # Optional settings. A name without a value is taken from .env, and left out when it
+      # is not there, so the defaults in the app apply. Explained in .env.example.
+      - APP_URL
+      - ALLOW_SIGNUP
+      - ENFORCE_TOKEN_PFP
+      - FORWARDED_ALLOW_IPS
+      - LOG_FORMAT
+      - TOTP_APP_NAME
+      - WEBHOOK_ALLOW_PRIVATE
+      # E-mail
+      - EMAIL_PROVIDER
+      - EMAIL_FROM
+      - EMAIL_FROM_NAME
+      - SMTP_HOST
+      - SMTP_PORT
+      - SMTP_USER
+      - SMTP_PASSWORD
+      - SMTP_TLS
+      - RESEND_API_KEY
+      - SENDGRID_API_KEY
+      # Alerts
+      - WARRANTY_ALERTS_ENABLED
+      - WARRANTY_ALERT_DAYS
+      - LICENCE_ALERTS_ENABLED
+      - LICENCE_ALERT_DAYS
+      - MAINTENANCE_ALERTS_ENABLED
+      - MAINTENANCE_ALERT_DAYS
+      # Backup
+      - BACKUP_ENABLED
+      - BACKUP_INTERVAL_HOURS
+      - BACKUP_RETAIN_DAYS
+      - BACKUP_S3_BUCKET
+      - BACKUP_S3_ACCESS_KEY
+      - BACKUP_S3_SECRET_KEY
+      - BACKUP_S3_REGION
+      - BACKUP_S3_PREFIX
+      - BACKUP_S3_ENDPOINT
+      # Stripe (DEPLOYMENT_MODE=saas)
+      - STRIPE_SECRET_KEY
+      - STRIPE_PUBLISHABLE_KEY
+      - STRIPE_WEBHOOK_SECRET
+      - STRIPE_PRICE_STARTER_MONTHLY
+      - STRIPE_PRICE_STARTER_ANNUAL
+      - STRIPE_PRICE_GROWTH_MONTHLY
+      - STRIPE_PRICE_GROWTH_ANNUAL
+      - STRIPE_PRICE_SCALE_MONTHLY
+      - STRIPE_PRICE_SCALE_ANNUAL
+      # Demo (DEPLOYMENT_MODE=demo)
+      - RESET_SECRET
+      - DEMO_MSP_PASSWORD
+      - DEMO_CLIENT_PASSWORD
 
 volumes:
   tether_db:    # MariaDB data

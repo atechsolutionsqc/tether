@@ -39,6 +39,11 @@ MAINTENANCE_ALERT_DAYS     = int(os.environ.get("MAINTENANCE_ALERT_DAYS", "3"))
 
 # ── Main scheduler loop ───────────────────────────────────────────────────────
 
+def _app_url() -> str:
+    from security import app_url
+    return app_url()
+
+
 async def start_scheduler():
     """Launch all background jobs. Called from app lifespan."""
     tasks = []
@@ -47,7 +52,8 @@ async def start_scheduler():
     if LICENCE_ALERT_ENABLED:
         tasks.append(asyncio.create_task(_licence_alert_loop()))
     if BACKUP_ENABLED:
-        tasks.append(asyncio.create_task(_backup_loop()))
+        from backup_service import backup_loop
+        tasks.append(asyncio.create_task(backup_loop()))
     if MAINTENANCE_ALERTS_ENABLED:
         tasks.append(asyncio.create_task(_maintenance_alert_loop()))
     tasks.append(asyncio.create_task(_preview_user_cleanup_loop()))
@@ -122,7 +128,7 @@ def _send_warranty_alerts():
             log.warning("Warranty alert: no active MSP admins to notify")
             return
 
-        app_url = os.environ.get("APP_URL", "https://usetether.ca")
+        app_url = _app_url()
 
         # Send one consolidated email per MSP admin covering all tenants
         total_assets = sum(len(v) for v in by_tenant.values())
@@ -224,7 +230,7 @@ def _send_licence_alerts():
             log.warning("Licence alert: no active MSP admins to notify")
             return
 
-        app_url = os.environ.get("APP_URL", "https://usetether.ca")
+        app_url = _app_url()
 
         all_expiring = []
         for lic in expiring:
@@ -384,7 +390,7 @@ async def _preview_user_cleanup_loop():
             next_run += timedelta(days=1)
         await asyncio.sleep((next_run - now).total_seconds())
         try:
-            _cleanup_preview_users()
+            await asyncio.get_event_loop().run_in_executor(None, _cleanup_preview_users)
         except Exception as exc:
             log.error(f"Preview user cleanup failed: {exc}")
 
@@ -399,6 +405,9 @@ def _cleanup_preview_users():
             User.email.like("__preview@%"),
             User.created_at < cutoff,
         ).all()
+        if stale:
+            from db.cleanup import before_user_delete
+            before_user_delete(db, [u.id for u in stale])
         for u in stale:
             db.delete(u)
         if stale:

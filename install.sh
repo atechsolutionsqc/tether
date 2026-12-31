@@ -36,9 +36,20 @@ pip install -r "$APP_DIR/requirements.txt"
 # 3. Data dir + secret
 mkdir -p "$APP_DIR/data"
 if [ ! -f "$APP_DIR/.env" ]; then
-  echo "==> Creating .env (edit it to set a real secret + admin password)"
+  echo "==> Creating .env with a random secret key"
   SECRET="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_hex(32))')"
-  sed "s/please-change-this-to-a-long-random-string/$SECRET/" "$APP_DIR/.env.example" > "$APP_DIR/.env"
+  ( umask 077; sed "s/please-change-this-to-a-long-random-string/$SECRET/" "$APP_DIR/.env.example" > "$APP_DIR/.env" )
+fi
+# Read one value from .env, without quotes
+env_value() { sed -n "s/^$1=//p" "$APP_DIR/.env" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"; }
+ADMIN_LOGIN="$(env_value ADMIN_EMAIL)"
+if [ -z "$ADMIN_LOGIN" ] || [ -z "$(env_value ADMIN_PASSWORD)" ]; then
+  if [ -n "${SUDO_USER:-}" ]; then chown "$SUDO_USER" "$APP_DIR/.env"; fi
+  echo
+  echo "==> Almost done. Tether has no default login:"
+  echo "    1. Open $APP_DIR/.env and fill in ADMIN_EMAIL and ADMIN_PASSWORD"
+  echo "    2. Run this installer again"
+  exit 1
 fi
 
 # 4. Optional systemd service
@@ -48,6 +59,9 @@ if [ "${1:-}" == "--service" ]; then
     exit 1
   fi
   SERVICE_USER="${SUDO_USER:-root}"
+  # Made by root above, but the service runs as this user
+  chown -R "$SERVICE_USER" "$APP_DIR/data"
+  chown "$SERVICE_USER" "$APP_DIR/.env"
   echo "==> Installing systemd service (user: $SERVICE_USER)"
   cat > /etc/systemd/system/tether.service <<EOF
 [Unit]
@@ -67,9 +81,10 @@ Restart=always
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now tether
+  systemctl enable tether
+  systemctl restart tether
   echo "==> Service started. Check status with: systemctl status tether"
-  echo "==> Tether is running on http://localhost:$PORT"
+  echo "==> Tether is running on http://localhost:$PORT  (sign in as ${ADMIN_LOGIN:-ADMIN_EMAIL from .env}, password: ADMIN_PASSWORD from .env)"
   exit 0
 fi
 
@@ -89,7 +104,7 @@ Then set these in your .env:
   DB_PASSWORD=yourpassword
   DB_NAME=tether
 
-Or just leave DB_HOST unset to use SQLite (zero setup required).
+Without DB_HOST, Tether uses SQLite (zero setup required). That is how the new .env is set up.
 
 ==> Done!
 
@@ -97,11 +112,12 @@ To start Tether:
 
   source "$VENV_DIR/bin/activate"
   cd "$APP_DIR/backend"
-  export \$(grep -v '^#' "$APP_DIR/.env" | xargs)
+  set -a; . "$APP_DIR/.env"; set +a
   export TETHER_DATA="$APP_DIR/data"
   uvicorn main:app --host 0.0.0.0 --port $PORT
 
-Then open http://localhost:$PORT  (default login: admin / admin)
+Then open http://localhost:$PORT  and sign in as ${ADMIN_LOGIN:-the ADMIN_EMAIL from .env}
+with the ADMIN_PASSWORD from .env.
 
 To install as a system service that starts on boot, run:
   sudo ./install.sh --service

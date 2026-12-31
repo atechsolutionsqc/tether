@@ -79,6 +79,9 @@ def totp_setup(
 
     # Store or replace pending secret (enabled=False until verified)
     existing = db.query(UserTotp).filter(UserTotp.user_id == cu.id).first()
+    if existing and existing.enabled:
+        # Replacing the secret would switch 2FA off without asking for the password.
+        raise HTTPException(400, "2FA is already on. Turn it off first, with your password.")
     if existing:
         existing.secret  = secret
         existing.enabled = False

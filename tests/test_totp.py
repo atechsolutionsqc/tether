@@ -53,7 +53,7 @@ class TestTotpVerify:
 
         # Clean up — disable so other tests aren't affected by forced 2FA on admin
         client.request("DELETE", "/api/auth/totp",
-                       json={"password": "admin"}, headers=auth)
+                       json={"password": "test-admin-password"}, headers=auth)
 
     def test_verify_invalid_code_rejected(self, client, auth):
         client.post("/api/auth/totp/setup", headers=auth)
@@ -63,12 +63,12 @@ class TestTotpVerify:
     def test_verify_without_setup_rejected(self, client, roles, auth):
         # Create a fresh MSP user with no setup
         r = client.post("/api/users", json={
-            "name": "MSP 2FA Fresh", "email": "msp2fa_fresh@usetether.ca",
+            "name": "MSP 2FA Fresh", "email": "msp2fa_fresh@example.com",
             "password": "Password123!", "role_id": roles["msp_admin"]["id"],
             "is_msp_staff": True,
         }, headers=auth)
         assert r.status_code == 200
-        lr = client.post("/api/auth/login", data={"username": "msp2fa_fresh@usetether.ca", "password": "Password123!"})
+        lr = client.post("/api/auth/login", data={"username": "msp2fa_fresh@example.com", "password": "Password123!"})
         fresh_auth = {"Authorization": f"Bearer {lr.json()['access_token']}"}
         r = client.post("/api/auth/totp/verify", json={"code": "123456"}, headers=fresh_auth)
         assert r.status_code == 400
@@ -78,12 +78,12 @@ class TestTotpLoginFlow:
     def test_login_returns_totp_required_when_enabled(self, client, auth, roles):
         # Create a dedicated MSP user for this test
         r = client.post("/api/users", json={
-            "name": "MSP TOTP Flow", "email": "msp_totp_flow@usetether.ca",
+            "name": "MSP TOTP Flow", "email": "msp_totp_flow@example.com",
             "password": "Password123!", "role_id": roles["msp_admin"]["id"],
             "is_msp_staff": True,
         }, headers=auth)
         assert r.status_code == 200
-        lr = client.post("/api/auth/login", data={"username": "msp_totp_flow@usetether.ca", "password": "Password123!"})
+        lr = client.post("/api/auth/login", data={"username": "msp_totp_flow@example.com", "password": "Password123!"})
         user_auth = {"Authorization": f"Bearer {lr.json()['access_token']}"}
 
         # Enable TOTP
@@ -92,7 +92,7 @@ class TestTotpLoginFlow:
         client.post("/api/auth/totp/verify", json={"code": code}, headers=user_auth)
 
         # Next login should return totp_required
-        r2 = client.post("/api/auth/login", data={"username": "msp_totp_flow@usetether.ca", "password": "Password123!"})
+        r2 = client.post("/api/auth/login", data={"username": "msp_totp_flow@example.com", "password": "Password123!"})
         assert r2.status_code == 200
         d = r2.json()
         assert d.get("totp_required") is True
@@ -112,18 +112,18 @@ class TestTotpLoginFlow:
 
     def test_authenticate_with_wrong_code_rejected(self, client, auth, roles):
         r = client.post("/api/users", json={
-            "name": "MSP TOTP Bad", "email": "msp_totp_bad@usetether.ca",
+            "name": "MSP TOTP Bad", "email": "msp_totp_bad@example.com",
             "password": "Password123!", "role_id": roles["msp_admin"]["id"],
             "is_msp_staff": True,
         }, headers=auth)
         assert r.status_code == 200
-        lr = client.post("/api/auth/login", data={"username": "msp_totp_bad@usetether.ca", "password": "Password123!"})
+        lr = client.post("/api/auth/login", data={"username": "msp_totp_bad@example.com", "password": "Password123!"})
         user_auth = {"Authorization": f"Bearer {lr.json()['access_token']}"}
         setup = client.post("/api/auth/totp/setup", headers=user_auth).json()
         code = pyotp.TOTP(setup["secret"]).now()
         client.post("/api/auth/totp/verify", json={"code": code}, headers=user_auth)
 
-        r2 = client.post("/api/auth/login", data={"username": "msp_totp_bad@usetether.ca", "password": "Password123!"})
+        r2 = client.post("/api/auth/login", data={"username": "msp_totp_bad@example.com", "password": "Password123!"})
         totp_token = r2.json()["totp_token"]
         ar = client.post("/api/auth/totp/authenticate", json={"totp_token": totp_token, "code": "000000"})
         assert ar.status_code == 400
@@ -142,12 +142,12 @@ class TestTotpLoginFlow:
 class TestTotpDisable:
     def test_disable_requires_correct_password(self, client, auth, roles):
         r = client.post("/api/users", json={
-            "name": "MSP TOTP Disable", "email": "msp_totp_disable@usetether.ca",
+            "name": "MSP TOTP Disable", "email": "msp_totp_disable@example.com",
             "password": "Password123!", "role_id": roles["msp_admin"]["id"],
             "is_msp_staff": True,
         }, headers=auth)
         assert r.status_code == 200
-        lr = client.post("/api/auth/login", data={"username": "msp_totp_disable@usetether.ca", "password": "Password123!"})
+        lr = client.post("/api/auth/login", data={"username": "msp_totp_disable@example.com", "password": "Password123!"})
         user_auth = {"Authorization": f"Bearer {lr.json()['access_token']}"}
         setup = client.post("/api/auth/totp/setup", headers=user_auth).json()
         code = pyotp.TOTP(setup["secret"]).now()
@@ -169,12 +169,12 @@ class TestTotpDisable:
 class TestTotpStatus:
     def test_status_false_by_default(self, client, roles, auth):
         r = client.post("/api/users", json={
-            "name": "MSP TOTP Status", "email": "msp_totp_status@usetether.ca",
+            "name": "MSP TOTP Status", "email": "msp_totp_status@example.com",
             "password": "Password123!", "role_id": roles["msp_admin"]["id"],
             "is_msp_staff": True,
         }, headers=auth)
         assert r.status_code == 200
-        lr = client.post("/api/auth/login", data={"username": "msp_totp_status@usetether.ca", "password": "Password123!"})
+        lr = client.post("/api/auth/login", data={"username": "msp_totp_status@example.com", "password": "Password123!"})
         user_auth = {"Authorization": f"Bearer {lr.json()['access_token']}"}
         r = client.get("/api/auth/totp/status", headers=user_auth)
         assert r.status_code == 200

@@ -18,6 +18,8 @@ from db.database import get_db
 from models.models import Asset, Category, Location, Employee, Tenant
 from security import get_current_user, CurrentUser, get_tenant_id
 
+from downloads import attachment
+
 router = APIRouter()
 
 
@@ -54,6 +56,7 @@ def warranty_report(
             "location_name":   a.location.name if a.location else None,
             "assigned_to_name": a.assigned_to.name if a.assigned_to else None,
             "purchase_cost":   a.purchase_cost,
+            "currency":        (a.tenant.currency if a.tenant else None) or "USD",
         }
         for a in q.all()
     ]
@@ -88,6 +91,16 @@ def assets_by_status(
     if by_tenant is not None:
         result["by_tenant"] = by_tenant
     return result
+
+
+def _currencies(db: Session, tenant_id: Optional[int]) -> list:
+    """Currencies of the clients in this report. Amounts in different ones cannot be added up."""
+    q = db.query(Tenant.currency).distinct()
+    if tenant_id is not None:
+        q = q.filter(Tenant.id == tenant_id)
+    else:
+        q = q.join(Asset, Asset.tenant_id == Tenant.id).filter(Asset.purchase_cost.isnot(None))
+    return sorted({c or "USD" for (c,) in q.all()})
 
 
 @router.get("/value")
@@ -157,6 +170,7 @@ def value_report(
                 "tenant_name": t.name,
                 "count":       tc,
                 "total_value": round(tv, 2),
+                "currency":    t.currency or "USD",
             })
 
     top_q = _asset_query(db, tenant_id).filter(
@@ -168,6 +182,7 @@ def value_report(
             "name":         a.name,
             "purchase_cost": a.purchase_cost,
             "tenant_name":  a.tenant.name if a.tenant else None,
+            "currency":     (a.tenant.currency if a.tenant else None) or "USD",
         }
         for a in top_q.all()
     ]
@@ -176,6 +191,7 @@ def value_report(
         "total_value":  round(total_value, 2),
         "by_category":  by_category,
         "top_assets":   top_assets,
+        "currencies":   _currencies(db, tenant_id),
     }
     if by_tenant is not None:
         result["by_tenant"] = by_tenant
@@ -220,6 +236,8 @@ def depreciation_report(
             "total_depreciation": dep["total_depreciation"],
             "depreciation_pct":   dep["depreciation_pct"],
             "end_of_life_date":   dep["end_of_life_date"],
+            "days_remaining":     dep["days_remaining"],
+            "currency":           (a.tenant.currency if a.tenant else None) or "USD",
             "fully_depreciated":  dep["fully_depreciated"],
             "annual_depreciation": dep["annual_depreciation"],
             "useful_life_years":  dep["useful_life_years"],
@@ -234,6 +252,7 @@ def depreciation_report(
 
     return {
         "items": items,
+        "currencies": _currencies(db, tenant_id),
         "summary": {
             "total_purchase_value":    total_purchase,
             "total_current_value":     total_current,
@@ -290,7 +309,7 @@ def depreciation_export(
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={fname}"},
+        headers=attachment(fname),
     )
 
 
@@ -379,7 +398,7 @@ def depreciation_schedule_export(
     fname = f"tether-depreciation-{a.asset_tag}-{date.today().isoformat()}.csv"
     return StreamingResponse(
         iter([output.getvalue()]), media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={fname}"},
+        headers=attachment(fname),
     )
 
 
@@ -407,7 +426,7 @@ def age_report(
     for a in assets:
         age_years = (today - a.purchase_date).days / 365.25
         for label, lo, hi in _AGE_BRACKETS:
-            if age_years >= lo and (hi is None or age_years < hi):
+            if max(age_years, 0) >= lo and (hi is None or age_years < hi):
                 brackets[label].append({
                     "id":           a.id,
                     "asset_tag":    a.asset_tag,
@@ -447,7 +466,7 @@ def age_report_export(
         age_years = (today - a.purchase_date).days / 365.25
         bracket = next(
             label for label, lo, hi in _AGE_BRACKETS
-            if age_years >= lo and (hi is None or age_years < hi)
+            if max(age_years, 0) >= lo and (hi is None or age_years < hi)
         )
         writer.writerow([
             a.asset_tag, a.name,
@@ -530,5 +549,5 @@ def export_report(
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={fname}"},
+        headers=attachment(fname),
     )

@@ -87,7 +87,7 @@ SECRET_KEY=replace-with-a-long-random-string
 
 # Your admin login
 ADMIN_EMAIL=you@yourcompany.com
-ADMIN_PASSWORD=changeme
+ADMIN_PASSWORD=choose-a-strong-password
 ADMIN_NAME=Your Name
 
 # Your company details
@@ -124,7 +124,7 @@ APP_URL=https://yourdomain.com
 
 # MSP admin login
 ADMIN_EMAIL=admin@yourdomain.com
-ADMIN_PASSWORD=changeme
+ADMIN_PASSWORD=choose-a-strong-password
 ADMIN_NAME=MSP Admin
 
 # Database
@@ -175,7 +175,7 @@ The script will print instructions to start the server manually:
 ```bash
 source .venv/bin/activate
 cd backend
-export $(grep -v '^#' ../.env | xargs)
+set -a; . ../.env; set +a
 export TETHER_DATA=../data
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
@@ -350,6 +350,20 @@ sudo certbot certonly \
   -d "*.yourdomain.com"
 ```
 
+### Real visitor addresses
+
+Tether limits wrong passwords per address and writes addresses in the audit log. Behind a proxy it sees the proxy's
+address, unless it may trust the proxy's `X-Forwarded-For` header. Set `FORWARDED_ALLOW_IPS` to the address the proxy
+connects **from**:
+
+- Without Docker, proxy on the same machine: nothing to do (`127.0.0.1` is trusted already).
+- Docker, proxy on the same machine: the gateway of the Docker network. Find it with
+  `docker inspect tether-app -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'`.
+- Proxy on another machine: that machine's address.
+
+With Docker, also set `APP_BIND=127.0.0.1` when the proxy runs on the same machine. Otherwise people can go around the
+proxy and choose their own address. For the same reason, do not use `*`.
+
 ---
 
 ## 7. Environment variable reference
@@ -360,17 +374,21 @@ sudo certbot certonly \
 |----------|---------|-------------|
 | `SECRET_KEY` | *(insecure built-in)* | Signs JWT tokens. **Must be set in production.** Generate: `python3 -c "import secrets; print(secrets.token_hex(32))"` |
 | `DEPLOYMENT_MODE` | `selfhosted` | `selfhosted` · `standalone` · `saas` · `demo` |
-| `BASE_DOMAIN` | `usetether.ca` | Root domain for subdomain routing. Set to your domain in MSP/SaaS mode. |
-| `APP_URL` | `https://usetether.ca` | Public URL — used in email links and invite URLs |
-| `ALLOW_SIGNUP` | `false` | Set `true` to enable public self-signup |
+| `BASE_DOMAIN` | `localhost` | Root domain for subdomain routing. Set to your domain in MSP/SaaS mode. |
+| `APP_URL` | `https://<BASE_DOMAIN>` | Public URL — used in email links and invite URLs. Set it in standalone mode too. |
+| `ALLOW_SIGNUP` | `false` | Set `true` to enable public self-signup. Works once per installation. |
+| `ENFORCE_TOKEN_PFP` | `true` | A password change ends all other sessions |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Address of the reverse proxy, see [Reverse proxy](#6-reverse-proxy-https) |
+| `APP_BIND` / `APP_PORT` | `0.0.0.0` / `8000` | Address and port on the host (Docker only) |
+| `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow webhooks to `http` and private addresses |
 | `TETHER_DATA` | `./data` | Directory for SQLite DB and uploads (bare-metal only) |
 
 ### Admin account (first run only)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_EMAIL` | `admin@usetether.ca` | Login email for the initial admin |
-| `ADMIN_PASSWORD` | `admin` | **Change this.** Password for the initial admin |
+| `ADMIN_EMAIL` | *(required)* | Login email for the initial admin |
+| `ADMIN_PASSWORD` | *(required)* | Password for the initial admin. `admin` and `changeme` are refused |
 | `ADMIN_NAME` | `MSP Admin` | Display name for the initial admin |
 
 ### Default tenant (first run only)
@@ -397,7 +415,7 @@ sudo certbot certonly \
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EMAIL_PROVIDER` | `none` | `none` · `smtp` · `resend` · `sendgrid` |
-| `EMAIL_FROM` | `noreply@usetether.ca` | From address |
+| `EMAIL_FROM` | *(required with a provider)* | From address |
 | `EMAIL_FROM_NAME` | `Tether` | From display name |
 | `SMTP_HOST` | `localhost` | SMTP hostname |
 | `SMTP_PORT` | `587` | SMTP port (587 = STARTTLS, 465 = SSL) |
@@ -418,6 +436,7 @@ sudo certbot certonly \
 | `BACKUP_S3_PREFIX` | `backups/` | Key prefix for backup objects |
 | `BACKUP_S3_ACCESS_KEY` | *(unset)* | S3 access key |
 | `BACKUP_S3_SECRET_KEY` | *(unset)* | S3 secret key |
+| `BACKUP_S3_ENDPOINT` | *(unset)* | Endpoint of an S3-compatible provider |
 
 ### Warranty alerts
 
@@ -538,7 +557,7 @@ BACKUP_S3_ACCESS_KEY=AKIAxxx
 BACKUP_S3_SECRET_KEY=xxx
 ```
 
-For Cloudflare R2 or other S3-compatible providers, set `DATABASE_URL` to include the custom endpoint, or configure `BACKUP_S3_ENDPOINT` if your provider requires a non-AWS endpoint URL.
+For Cloudflare R2 or other S3-compatible providers, set `BACKUP_S3_ENDPOINT` to the endpoint URL of the provider.
 
 Backups are timestamped and stored under `BACKUP_S3_PREFIX` (default: `backups/`). Files older than `BACKUP_RETAIN_DAYS` are automatically deleted.
 
@@ -551,7 +570,7 @@ Backups are timestamped and stored under `BACKUP_S3_PREFIX` (default: `backups/`
 | Mode | URL | Email | Password |
 |------|-----|-------|----------|
 | `standalone` | `http://localhost:8000` | value of `ADMIN_EMAIL` | value of `ADMIN_PASSWORD` |
-| `selfhosted` / `saas` | `http://localhost:8000` (root domain) | `admin@usetether.ca` | `admin` |
+| `selfhosted` / `saas` | `http://localhost:8000` (root domain) | value of `ADMIN_EMAIL` | value of `ADMIN_PASSWORD` |
 
 **Change your password immediately** after the first login. Go to **Settings → Change Password**.
 
@@ -611,7 +630,7 @@ sudo systemctl restart tether
 ```bash
 # Docker — MariaDB
 docker exec tether-db sh -c \
-  "mysqldump -u tether -p\$MARIADB_PASSWORD tether" \
+  "mariadb-dump -u tether -p\$MARIADB_PASSWORD tether" \
   > tether-$(date +%Y%m%d).sql
 
 # Docker — SQLite (only if not using MariaDB)
@@ -632,7 +651,7 @@ mysqldump -u tether -p tether > tether-$(date +%Y%m%d).sql
 ```bash
 # Docker — MariaDB
 docker exec -i tether-db sh -c \
-  "mysql -u tether -p\$MARIADB_PASSWORD tether" \
+  "mariadb -u tether -p\$MARIADB_PASSWORD tether" \
   < tether-20240101.sql
 
 # Docker — SQLite
@@ -702,19 +721,19 @@ Common causes:
 If you've lost the admin password, update it directly in the database. First get the bcrypt hash of your new password:
 
 ```bash
-python3 -c "from passlib.hash import bcrypt; print(bcrypt.hash('newpassword'))"
+docker exec -it tether-app python -c "import bcrypt, getpass; print(bcrypt.hashpw(getpass.getpass().encode(), bcrypt.gensalt()).decode())"
 ```
 
 Then update:
 
 ```bash
 # Docker MariaDB
-docker exec -it tether-db mysql -u tether -p tether \
-  -e "UPDATE users SET password_hash='<hash>' WHERE email='admin@usetether.ca';"
+docker exec -it tether-db mariadb -u tether -p tether \
+  -e "UPDATE users SET password_hash='<hash>' WHERE email='your-admin-email';"
 
 # Bare-metal SQLite
 sqlite3 data/tether.db \
-  "UPDATE users SET password_hash='<hash>' WHERE email='admin@usetether.ca';"
+  "UPDATE users SET password_hash='<hash>' WHERE email='your-admin-email';"
 ```
 
 ### Viewing the API docs

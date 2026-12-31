@@ -40,7 +40,7 @@ import logging
 import os
 import subprocess
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -78,13 +78,41 @@ def _get_s3_client():
 
 async def backup_loop():
     log.info(f"Backup job: running every {BACKUP_INTERVAL_H}h")
+    loop = asyncio.get_event_loop()
+    await asyncio.sleep(60)                 # let the server start first
     while True:
-        await asyncio.sleep(BACKUP_INTERVAL_H * 3600)
+        wait = BACKUP_INTERVAL_H * 3600
         try:
-            result = await asyncio.get_event_loop().run_in_executor(None, run_backup)
-            log.info(f"Scheduled backup complete: {result}")
+            # Count from the newest backup, not from the start of this server: a server that
+            # restarts every day would otherwise never make one.
+            wait = await loop.run_in_executor(None, _seconds_until_due)
+            if wait <= 0:
+                result = await loop.run_in_executor(None, run_backup)
+                log.info(f"Scheduled backup complete: {result}")
+                wait = BACKUP_INTERVAL_H * 3600
         except Exception as exc:
             log.error(f"Backup job failed: {exc}", exc_info=True)
+            wait = min(3600, BACKUP_INTERVAL_H * 3600)      # try again within the hour
+        await asyncio.sleep(max(wait, 60))
+
+
+def _seconds_until_due() -> float:
+    if not _s3_configured():
+        return BACKUP_INTERVAL_H * 3600
+    objects = _all_backups(_get_s3_client())
+    if not objects:
+        return 0
+    age = (datetime.now(timezone.utc) - objects[0]["LastModified"]).total_seconds()
+    return BACKUP_INTERVAL_H * 3600 - age
+
+
+def _all_backups(s3) -> list:
+    """Every backup in the bucket, newest first."""
+    objects = []
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=S3_BUCKET, Prefix=S3_PREFIX.lstrip("/")):
+        objects += [o for o in page.get("Contents", []) if o["Key"].rsplit("/", 1)[-1].startswith("tether-")]
+    objects.sort(key=lambda o: o["LastModified"], reverse=True)
+    return objects
 
 
 # ── Core backup logic ─────────────────────────────────────────────────────────
@@ -109,7 +137,7 @@ def run_backup() -> dict:
     # Determine backup method
     if db_url.startswith("postgresql") or db_url.startswith("postgres"):
         data, filename = _backup_postgres(db_url, timestamp)
-    elif db_url.startswith("mysql") or db_host:
+    elif db_url.startswith("mysql") or (db_host and not db_url):
         data, filename = _backup_mariadb(db_url, db_host, timestamp)
     else:
         data, filename = _backup_sqlite(timestamp)
@@ -161,7 +189,8 @@ def _backup_mariadb(db_url: str, db_host: str, timestamp: str):
         url = db_url.replace("mysql+pymysql://", "mysql://")
         p   = urllib.parse.urlparse(url)
         host, port, user, pw, db = (
-            p.hostname, p.port or 3306, p.username, p.password,
+            p.hostname, p.port or 3306, urllib.parse.unquote(p.username or ""),
+            urllib.parse.unquote(p.password or ""),
             p.path.lstrip("/"),
         )
     else:
@@ -176,7 +205,6 @@ def _backup_mariadb(db_url: str, db_host: str, timestamp: str):
         f"--host={host}", f"--port={port}",
         f"--user={user}",
         "--single-transaction", "--routines", "--triggers",
-        "--set-gtid-purged=OFF",
         db,
     ]
     # Pass password via env var to avoid exposure in process listings (ps aux)
@@ -192,7 +220,7 @@ def _backup_postgres(db_url: str, timestamp: str):
     """Dump PostgreSQL via pg_dump."""
     import urllib.parse
     parsed = urllib.parse.urlparse(db_url)
-    pg_password = parsed.password or ""
+    pg_password = urllib.parse.unquote(parsed.password or "")
     # Rebuild the URL without the password so credentials never appear in the
     # pg_dump command-line argument (visible in ps/audit logs). urlunparse
     # handles percent-encoded passwords correctly; str.replace on the raw URL
@@ -200,7 +228,7 @@ def _backup_postgres(db_url: str, timestamp: str):
     user_part = f"{parsed.username}:@" if parsed.username else ""
     host_part = parsed.hostname + (f":{parsed.port}" if parsed.port else "")
     safe_netloc = user_part + host_part
-    safe_url = urllib.parse.urlunparse(parsed._replace(netloc=safe_netloc))
+    safe_url = urllib.parse.urlunparse(parsed._replace(scheme="postgresql", netloc=safe_netloc))
     cmd = ["pg_dump", "--format=plain", safe_url]
     result = subprocess.run(cmd, capture_output=True, timeout=300,
                             env={**os.environ, "PGPASSWORD": pg_password})
@@ -211,11 +239,21 @@ def _backup_postgres(db_url: str, timestamp: str):
 
 def _backup_sqlite(timestamp: str):
     """Copy the SQLite file."""
-    data_dir  = os.environ.get("TETHER_DATA", "./data")
-    db_path   = Path(data_dir) / "tether.db"
+    import sqlite3
+    import tempfile
+    from db.database import engine
+    db_path = Path(engine.url.database)
     if not db_path.exists():
         raise FileNotFoundError(f"SQLite database not found at {db_path}")
-    return db_path.read_bytes(), f"tether-{timestamp}.db"
+    # SQLite's own backup: a plain copy can catch the file in the middle of a write.
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "tether.db"
+        src, dst = sqlite3.connect(db_path), sqlite3.connect(copy)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close(); src.close()
+        return copy.read_bytes(), f"tether-{timestamp}.db"
 
 
 # ── Prune old backups ─────────────────────────────────────────────────────────
@@ -226,15 +264,12 @@ def _prune_old_backups(s3, prefix: str) -> int:
         return 0
 
     cutoff = datetime.utcnow() - timedelta(days=BACKUP_RETAIN_DAYS)
-    paginator = s3.get_paginator("list_objects_v2")
-    deleted   = 0
-
-    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix.lstrip("/")):
-        for obj in page.get("Contents", []):
-            if obj["LastModified"].replace(tzinfo=None) < cutoff:
-                s3.delete_object(Bucket=S3_BUCKET, Key=obj["Key"])
-                deleted += 1
-                log.debug(f"Pruned old backup: {obj['Key']}")
+    deleted = 0
+    for obj in _all_backups(s3):        # only our own files, whatever else is in the bucket
+        if obj["LastModified"].replace(tzinfo=None) < cutoff:
+            s3.delete_object(Bucket=S3_BUCKET, Key=obj["Key"])
+            deleted += 1
+            log.debug(f"Pruned old backup: {obj['Key']}")
 
     if deleted:
         log.info(f"Pruned {deleted} backup(s) older than {BACKUP_RETAIN_DAYS} days")
@@ -248,12 +283,7 @@ def list_backups(limit: int = 20) -> list:
     if not _s3_configured():
         return []
     try:
-        s3       = _get_s3_client()
-        prefix   = S3_PREFIX.lstrip("/")
-        response = s3.list_objects_v2(Bucket=S3_BUCKET, Prefix=prefix,
-                                      MaxKeys=limit)
-        objects  = response.get("Contents", [])
-        objects.sort(key=lambda o: o["LastModified"], reverse=True)
+        objects = _all_backups(_get_s3_client())
         return [
             {
                 "key":          o["Key"],

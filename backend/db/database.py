@@ -1,4 +1,6 @@
 import os
+from datetime import datetime
+from urllib.parse import quote_plus
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker, declarative_base
 
@@ -25,6 +27,7 @@ def _build_database_url() -> str:
     db_pass = os.environ.get("DB_PASSWORD", "")
 
     if db_host and db_user:
+        db_user, db_pass = quote_plus(db_user), quote_plus(db_pass)
         return f"mysql+pymysql://{db_user}:{db_pass}@{db_host}:{db_port}/{db_name}?charset=utf8mb4"
 
     # SQLite fallback
@@ -86,6 +89,7 @@ ALL_PERMISSIONS = [
     ("reports.view",      "View reports"),
     ("settings.manage",   "Manage tenant settings"),
     ("tenants.manage",    "Create/edit/delete tenants (MSP only)"),
+    ("tenants.promote",   "Give or take away MSP staff status (MSP only)"),
     ("msp.dashboard",     "Access the MSP cross-client dashboard"),
     ("msp.impersonate",   "Jump into any client tenant"),
 ]
@@ -118,11 +122,11 @@ DEFAULT_ROLES = {
 def _run_migrations(conn):
     """
     Lightweight schema migrations for installs that pre-date a model change.
-    Uses ADD COLUMN IF NOT EXISTS (MariaDB 10.3+ / SQLite via try/except).
-    Each entry is idempotent — safe to run on every startup.
+    Adds only the columns that are missing, so it is safe to run on every startup.
     """
+    import contextlib
     import logging
-    from sqlalchemy import text
+    from sqlalchemy import inspect, text
     log = logging.getLogger(__name__)
 
     migrations = [
@@ -133,7 +137,7 @@ def _run_migrations(conn):
         ("tenants", "email_accent_color", "VARCHAR(20)"),
         # 0.0.8 — depreciation columns on assets
         ("assets",  "useful_life_years",  "INT"),
-        ("assets",  "salvage_value",      "DOUBLE"),
+        ("assets",  "salvage_value",      "DOUBLE PRECISION"),
         # 1.1.1 — invite token_hash column (replaces plaintext token)
         ("invite_tokens", "token_hash", "VARCHAR(64)"),
         # 1.1.0 — per-tenant asset tag prefix
@@ -143,19 +147,58 @@ def _run_migrations(conn):
         ("tenants", "webhook_secret", "VARCHAR(120)"),
     ]
 
+    existing: dict = {}
     for table, column, col_type in migrations:
+        if table not in existing:
+            existing[table] = {c["name"] for c in inspect(conn).get_columns(table)}
+        if column in existing[table]:
+            continue
         try:
-            if _is_sqlite:
+            # Own savepoint: on PostgreSQL one error would otherwise stop all later steps.
+            # MariaDB/MySQL commits on every ALTER TABLE, which removes the savepoint.
+            with contextlib.nullcontext() if _is_mysql else conn.begin_nested():
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}"))
-            else:
-                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_type}"))
         except Exception as exc:
-            # SQLite raises OperationalError "duplicate column name" — that's fine
-            msg = str(exc).lower()
-            if "duplicate column" in msg or "already exists" in msg:
-                pass  # column already present
-            else:
-                log.warning("Migration ALTER TABLE %s ADD COLUMN %s: %s", table, column, exc)
+            log.warning("Migration ALTER TABLE %s ADD COLUMN %s: %s", table, column, exc)
+
+    _rebuild_old_invites(conn)
+
+
+def _rebuild_old_invites(conn):
+    """
+    Before 1.1.1 invite_tokens had a required, plain-text `token` column. New invites
+    do not fill it, so every insert failed. Build the table again without it; open
+    invites keep working because the hash is made from the old token.
+    """
+    import hashlib
+    from sqlalchemy import inspect, text
+    from models.models import InviteToken
+
+    columns = {c["name"] for c in inspect(conn).get_columns("invite_tokens")}
+    if "token" not in columns:
+        return
+    table = InviteToken.__table__
+    rows = [dict(r) for r in conn.execute(text("SELECT * FROM invite_tokens")).mappings()]
+    keep, seen = [], set()
+    for row in rows:
+        if not row.get("token_hash") and row.get("token"):
+            row["token_hash"] = hashlib.sha256(row["token"].encode()).hexdigest()
+        if not row.get("token_hash") or row["token_hash"] in seen:
+            continue
+        seen.add(row["token_hash"])
+        new = {}
+        for col in table.columns:
+            if col.name == "id":
+                continue        # the new table numbers its own rows (PostgreSQL counter)
+            value = row.get(col.name)
+            if isinstance(value, str) and col.name in ("created_at", "expires_at"):
+                value = datetime.fromisoformat(value)      # SQLite gives text here
+            new[col.name] = bool(value) if col.name == "used" else value
+        keep.append(new)
+    table.drop(conn)
+    table.create(conn)
+    if keep:
+        conn.execute(table.insert(), keep)
 
 
 def init_db():
@@ -199,12 +242,25 @@ def init_db():
 
     # Warn loudly if the default admin password is still in use outside demo mode
     deployment_mode = os.environ.get("DEPLOYMENT_MODE", "selfhosted")
-    admin_pass = os.environ.get("ADMIN_PASSWORD", "admin")
+    admin_pass = os.environ.get("ADMIN_PASSWORD", "")
     if admin_pass == "admin" and deployment_mode != "demo":
         log.warning(
             "⚠️  SECURITY: Default admin password 'admin' is still in use. "
             "Set ADMIN_PASSWORD in your .env to a strong password immediately."
         )
+
+
+def _first_admin_login() -> tuple:
+    """Sign-in for the first administrator. There is no default: everybody would know it."""
+    email    = os.environ.get("ADMIN_EMAIL", "").strip()
+    password = os.environ.get("ADMIN_PASSWORD", "")
+    demo     = os.environ.get("DEPLOYMENT_MODE", "selfhosted") == "demo"
+    if "@" not in email or not password or (password.lower() in ("admin", "changeme") and not demo):
+        raise RuntimeError(
+            "Set ADMIN_EMAIL to your own e-mail address and ADMIN_PASSWORD to a password "
+            "you choose (not 'admin' or 'changeme') in .env, then start Tether again."
+        )
+    return email, password
 
 
 def _seed(db):
@@ -256,8 +312,6 @@ def _seed(db):
             db.add(Location(tenant_id=t.id, name=lname))
 
     # 4. Admin user — MSP admin in normal modes; client_admin in standalone
-    admin_email = os.environ.get("ADMIN_EMAIL", "admin@usetether.ca")
-    admin_pass  = os.environ.get("ADMIN_PASSWORD", "admin")
     admin_name  = os.environ.get("ADMIN_NAME", "Admin" if standalone else "MSP Admin")
 
     if standalone:
@@ -267,6 +321,7 @@ def _seed(db):
             User.tenant_id == default_tenant.id,
             User.is_msp_staff == False,  # noqa: E712
         ).first():
+            admin_email, admin_pass = _first_admin_login()
             db.add(User(
                 tenant_id=default_tenant.id,
                 role_id=role_map["client_admin"].id,
@@ -278,6 +333,7 @@ def _seed(db):
     else:
         # MSP / SaaS / demo: seed MSP admin
         if not db.query(User).filter(User.is_msp_staff == True).first():  # noqa: E712
+            admin_email, admin_pass = _first_admin_login()
             db.add(User(
                 tenant_id=None,
                 role_id=role_map["msp_admin"].id,
@@ -290,7 +346,7 @@ def _seed(db):
     # 5. Billing row (one per installation; skipped in standalone)
     if not standalone:
         from billing import is_saas, DEPLOYMENT_MODE
-        from datetime import datetime, timedelta
+        from datetime import timedelta
         if not db.query(MspBilling).first():
             tier = "trial" if is_saas() else "selfhosted"
             trial_ends = datetime.utcnow() + timedelta(days=30) if tier == "trial" else None

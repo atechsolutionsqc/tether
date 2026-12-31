@@ -178,10 +178,14 @@ class TestQR:
         assert r.headers["content-type"] == "image/png"
         assert len(r.content) > 100  # non-empty PNG
 
-    def test_qr_no_auth_required(self, client, tenant, fresh_asset):
-        """QR endpoint is public."""
+    def test_qr_needs_sign_in(self, client, tenant, fresh_asset):
+        """Otherwise asset tags can be read by counting IDs."""
         r = client.get(f"/api/assets/{fresh_asset['id']}/qr",
                        headers={"host": f"{tenant['slug']}.localhost"})
+        assert r.status_code == 401
+
+    def test_qr_without_subdomain(self, client, auth, fresh_asset):
+        r = client.get(f"/api/assets/{fresh_asset['id']}/qr", headers=auth)
         assert r.status_code == 200
 
 

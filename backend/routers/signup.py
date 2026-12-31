@@ -26,13 +26,13 @@ from slugify import slugify
 
 from db.database import get_db
 from models.models import User, Tenant, Category, Location, Role, MspBilling
-from security import hash_password, validate_password_strength, create_token
+from security import hash_password, validate_password_strength, create_token, app_url, find_user_by_email
 from billing import is_saas
 from rate_limit import consume
 
 log = logging.getLogger(__name__)
 router = APIRouter()
-APP_URL = os.environ.get("APP_URL", "https://usetether.ca")
+APP_URL = app_url()
 
 # Only allow signup in SaaS mode, or if explicitly enabled on self-hosted
 SIGNUP_ENABLED = is_saas() or os.environ.get("ALLOW_SIGNUP", "false").lower() == "true"
@@ -50,7 +50,6 @@ class SignupRequest(BaseModel):
     email:        EmailStr
     password:     str
     msp_name:     str          # The MSP's company name
-    agree_terms:  bool = False
 
     @field_validator("password")
     @classmethod
@@ -77,13 +76,6 @@ class SignupRequest(BaseModel):
             raise ValueError("MSP / company name is required")
         return v
 
-    @field_validator("agree_terms")
-    @classmethod
-    def must_agree(cls, v: bool) -> bool:
-        if not v:
-            raise ValueError("You must agree to the terms of service")
-        return v
-
 
 # ── Endpoint ──────────────────────────────────────────────────────────────────
 
@@ -99,8 +91,15 @@ def signup(body: SignupRequest, request: Request, db: Session = Depends(get_db))
     ip = request.client.host if request.client else "unknown"
     _check_signup_rate(ip)
 
+    # MSP staff see every client in this database and there is one billing row, so one
+    # installation can only belong to one MSP. More staff are added in Settings.
+    billing = db.query(MspBilling).first()
+    if billing and billing.msp_name:
+        raise HTTPException(403, "This installation already belongs to a company. "
+                                 "Ask its administrator for an account.")
+
     # Check email not already taken
-    existing = db.query(User).filter(User.email == body.email.lower()).first()
+    existing = find_user_by_email(db, body.email)
     if existing:
         raise HTTPException(400, "An account with that email already exists.")
 
@@ -135,7 +134,6 @@ def signup(body: SignupRequest, request: Request, db: Session = Depends(get_db))
     _seed_tenant_defaults(tenant.id, db)
 
     # Create / update billing row
-    billing = db.query(MspBilling).first()
     if billing:
         # Existing install — just update email and name
         billing.billing_email = body.email.lower()

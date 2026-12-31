@@ -219,14 +219,15 @@ def tenant_preview_token(
     """
     cu.require("msp.dashboard")
 
+    import secrets
     from models.models import Role
-    from security import hash_password, create_token
+    from security import hash_password, create_token, verify_password, PREVIEW_EMAIL_PREFIX
 
     tenant = db.query(Tenant).get(tid)
     if not tenant:
         raise HTTPException(404, "Tenant not found")
 
-    preview_email = f"__preview@{tenant.slug}.tether"
+    preview_email = f"{PREVIEW_EMAIL_PREFIX}{tenant.slug}.tether"
     user = db.query(User).filter(User.email == preview_email, User.tenant_id == tid).first()
 
     if not user:
@@ -239,7 +240,7 @@ def tenant_preview_token(
         user = User(
             name="MSP Preview",
             email=preview_email,
-            password_hash=hash_password("preview"),
+            password_hash=hash_password(secrets.token_urlsafe(32)),   # nobody knows it; login refuses this account too
             tenant_id=tid,
             is_msp_staff=False,
             role_id=role.id,
@@ -248,6 +249,10 @@ def tenant_preview_token(
         db.add(user)
         db.commit()
         db.refresh(user)
+    elif verify_password("preview", user.password_hash):
+        # Made by an older version, with a password that is in the source code.
+        user.password_hash = hash_password(secrets.token_urlsafe(32))
+        db.commit()
 
     token = create_token(user.id, user.tenant_id, False, user.password_hash)
     return {"token": token, "slug": tenant.slug}
@@ -273,7 +278,7 @@ def get_audit_log(
     if resource:
         q = q.filter(AuditLog.resource == resource)
     total = q.count()
-    items = q.order_by(AuditLog.timestamp.desc()).offset(offset).limit(limit).all()
+    items = q.order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).offset(offset).limit(limit).all()
     return {
         "total": total,
         "offset": offset,
@@ -313,7 +318,7 @@ def export_audit_log(
         q = q.filter(AuditLog.action == action)
     if resource:
         q = q.filter(AuditLog.resource == resource)
-    rows = q.order_by(AuditLog.timestamp.desc()).all()
+    rows = q.order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).all()
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["timestamp", "actor_email", "actor_name", "tenant_name",

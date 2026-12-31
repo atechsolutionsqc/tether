@@ -7,6 +7,55 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### 3.1.0 — review of 2026-12-27
+
+Result of a full review of the code. No manual database step: older databases are updated at the first start.
+
+#### Please check after the update
+- **QR code image** — `GET /api/assets/{id}/qr` needs a signed-in user now.
+- **Public sign-up works once** per installation: the first sign-up becomes the MSP administrator.
+- **Webhooks** only go to public `https` addresses, unless `WEBHOOK_ALLOW_PRIVATE=true`.
+- **A password change ends all other sessions** (`ENFORCE_TOKEN_PFP=true` is the default).
+- **Behind a reverse proxy**, set `FORWARDED_ALLOW_IPS` (see setup.md), otherwise sign-in limits count all visitors as one.
+- `docker-compose.yml` passes every optional setting on (e-mail, `APP_URL`, backup, alerts, Stripe). Settings that were in `.env` without effect start working. `DATABASE_URL` is still not passed on: compose uses its own MariaDB.
+- `BASE_DOMAIN` defaults to `localhost`, and `APP_URL` to `https://<BASE_DOMAIN>`.
+
+- **No default login**: a new installation needs your own `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env`. Existing accounts do not change.
+- **`SECRET_KEY`**: Tether does not start with the public example value. Setting a new key signs everybody out once.
+- **`EMAIL_FROM`** has no default: set it to an address on your own domain if you use e-mail.
+
+#### Security
+- Removed `usetether.ca`, a domain that does not belong to the project, from the default login, sender address, links and contact details. Reset and invite links use the address of your own installation.
+- A client administrator can no longer give out MSP roles, or change users of other clients or MSP staff.
+- Two-factor sign-in is required on every sign-in path; setting it up again no longer switches it off.
+- The hidden preview user has no usable password and is always cleaned up.
+- A user without a client who is not MSP staff no longer sees all clients' data.
+- People, categories and locations of another client are refused everywhere an id is accepted.
+- The webhook secret is no longer sent to the browser; a user can only delete their own requests without `assets.edit`.
+- Names and tags are escaped on the label page and in all buttons.
+
+#### Fixed
+- **Forms in pop-ups, bulk actions, filters and "Run now" buttons work again**: the page's script policy blocked them, and most reported success.
+- CSV import changes only the columns in the file, refuses unreadable dates, costs and statuses with a message, and the preview shows exactly what will happen.
+- CSV exports follow the chosen client. Lists show all entries, not only the first 200.
+- Asset photos are kept when the Docker image is rebuilt. The database backup works in Docker, also after a restart, and says so when it fails.
+- Deleting assets, people, users and clients that were in use no longer gives an error 500.
+- Check-out, check-in, status and history always agree; returns show in a person's history; a self-service link stops working once the asset is back.
+- Upgrades from older versions finish on MariaDB, PostgreSQL and SQLite, and open invites keep working.
+- Dates no longer show one day early; times use the visitor's time zone.
+- Settings forms no longer erase each other's values.
+- Stripe: a paid subscription is activated, events of other customers are ignored, and the trial ends.
+- Totals are kept per currency instead of adding different currencies together.
+- Webhooks are sent in the background, so saving does not wait for them.
+- Client portal shows only the user's own assets. QR codes work in standalone mode and at the MSP root.
+- Invite links, the client set-up wizard, saved views, label printing, the age report export, the depreciation report and the demo reset.
+- E-mail addresses are compared without regard to capitals.
+- `install.sh`: SQLite unless `DB_HOST` is set, values with spaces, the right sign-in name, and data owned by the service user.
+
+#### Removed
+- The old billing page (`pageBilling`/`selectTier`), replaced by the Stripe page.
+
+
 ### Security
 - **Cross-tenant employee write access blocked** *(CRITICAL)* — `PUT /api/employees/{id}` and `DELETE /api/employees/{id}` were missing the `tenant_id` isolation check, allowing any authenticated user to modify or delete employees from any tenant. Both endpoints now return 404 for resources outside the requesting tenant.
 - **Cross-tenant saved-filter delete blocked** *(MEDIUM)* — `DELETE /api/saved-filters/{id}` checked `user_id` but not `tenant_id`, allowing a user to delete filters belonging to the same user ID on a different tenant. The endpoint now enforces both checks.

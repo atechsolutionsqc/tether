@@ -60,7 +60,7 @@ The simplest setup — no subdomain DNS needed.
 DEPLOYMENT_MODE=standalone
 SECRET_KEY=your-long-random-string
 ADMIN_EMAIL=you@yourcompany.com
-ADMIN_PASSWORD=changeme
+ADMIN_PASSWORD=choose-a-strong-password
 DEFAULT_TENANT_NAME=Your Company Name
 DEFAULT_TENANT_SLUG=yourcompany
 ```
@@ -84,7 +84,7 @@ DEPLOYMENT_MODE=selfhosted
 SECRET_KEY=your-long-random-string
 BASE_DOMAIN=yourdomain.com
 ADMIN_EMAIL=admin@yourdomain.com
-ADMIN_PASSWORD=changeme
+ADMIN_PASSWORD=choose-a-strong-password
 ```
 
 **Requirements:** Docker + Docker Compose, wildcard DNS (`*.yourdomain.com` → your server)
@@ -142,7 +142,7 @@ nano .env
 # 3. Start the server
 source .venv/bin/activate
 cd backend
-export $(grep -v '^#' ../.env | xargs)
+set -a; . ../.env; set +a
 export TETHER_DATA=../data
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
@@ -167,16 +167,11 @@ The app migrates the database on startup — no manual SQL steps needed.
 
 ---
 
-## Default Login
+## First Login
 
-The first-run admin account is controlled by `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env`.
+There is no default login. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` before the first start: Tether creates the first administrator from them. Without them, or with the password `admin` or `changeme`, it does not start and says why. They are not used again once that account exists.
 
-| Mode | Default email | Default password |
-|------|--------------|-----------------|
-| `standalone` | value of `ADMIN_EMAIL` | value of `ADMIN_PASSWORD` |
-| `selfhosted` / `saas` | `admin@usetether.ca` | `admin` |
-
-**Change the password immediately** via Settings → Change Password, and set a proper `SECRET_KEY` before exposing the app on a network.
+Also set your own `SECRET_KEY`: the example value is refused.
 
 ---
 
@@ -186,12 +181,15 @@ The first-run admin account is controlled by `ADMIN_EMAIL` and `ADMIN_PASSWORD` 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SECRET_KEY` | *(insecure default)* | Secret for signing JWT tokens. Generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
+| `SECRET_KEY` | *(required)* | Secret for signing JWT tokens. Generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
 | `DEPLOYMENT_MODE` | `selfhosted` | `selfhosted` · `standalone` · `saas` · `demo` — see [Deployment Modes](#deployment-modes) |
-| `BASE_DOMAIN` | `usetether.ca` | Root domain for subdomain routing (MSP/SaaS only). Not required in standalone mode. |
-| `APP_URL` | `https://usetether.ca` | Public URL of the app, used in emails and invite links |
-| `ALLOW_SIGNUP` | `false` | Set to `true` to enable public sign-up |
-| `TETHER_DATA` | `./data` | Directory where the SQLite database is stored |
+| `BASE_DOMAIN` | `localhost` | Root domain for subdomain routing (MSP/SaaS only). Not required in standalone mode. |
+| `APP_URL` | `https://<BASE_DOMAIN>` | Public URL of the app, used in emails and invite links. Set it in standalone mode too. |
+| `ALLOW_SIGNUP` | `false` | Set to `true` to enable public sign-up. Works once per installation: the first sign-up becomes the MSP administrator |
+| `ENFORCE_TOKEN_PFP` | `true` | A password change ends all other sessions |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Address of the reverse proxy, so sign-in limits and the audit log see the real visitor. See [setup.md](setup.md#6-reverse-proxy-https) |
+| `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow webhooks to `http` and private addresses |
+| `TETHER_DATA` | `./data` | Directory for the SQLite database and the asset photos |
 
 ### Admin account (first run only)
 
@@ -199,8 +197,8 @@ In `selfhosted`/`saas` mode this creates the MSP admin. In `standalone` mode thi
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_EMAIL` | `admin@usetether.ca` | Login email for the initial admin account |
-| `ADMIN_PASSWORD` | `admin` | Password for the initial admin account |
+| `ADMIN_EMAIL` | *(required)* | Login email for the initial admin account |
+| `ADMIN_PASSWORD` | *(required)* | Password for the initial admin account |
 | `ADMIN_NAME` | `Admin` | Display name for the initial admin account |
 
 ### Company / default tenant (first run only)
@@ -228,7 +226,7 @@ In `standalone` mode this is your company. In MSP mode this is the first demo/de
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EMAIL_PROVIDER` | `none` | Email backend: `none`, `smtp`, `resend`, or `sendgrid` |
-| `EMAIL_FROM` | `noreply@usetether.ca` | From address for outgoing emails |
+| `EMAIL_FROM` | *(required with a provider)* | From address for outgoing emails |
 | `EMAIL_FROM_NAME` | `Tether` | Display name for outgoing emails |
 | `SMTP_HOST` | `localhost` | SMTP server hostname |
 | `SMTP_PORT` | `587` | SMTP port |
@@ -249,6 +247,7 @@ In `standalone` mode this is your company. In MSP mode this is the first demo/de
 | `BACKUP_S3_PREFIX` | `backups/` | Key prefix for backup objects |
 | `BACKUP_S3_ACCESS_KEY` | *(unset)* | S3 access key |
 | `BACKUP_S3_SECRET_KEY` | *(unset)* | S3 secret key |
+| `BACKUP_S3_ENDPOINT` | *(unset)* | Endpoint of an S3-compatible provider. Unset = AWS |
 
 ### Warranty Alerts
 
@@ -331,7 +330,7 @@ DATABASE_URL=postgresql://user:pass@host:5432/tether
 
 ### Preview as client
 
-Each client row in the Clients page has a **preview (eye) button**. Clicking it opens a new browser tab logged in as a read-only demo user for that tenant — letting you see exactly what that client's users see without sharing credentials or creating a real account. The preview session expires when the tab is closed.
+Each client row in the Clients page has a **preview (eye) button**. Clicking it opens a new browser tab logged in as a hidden administrator of that tenant — letting you see and do what the client's own administrator can, without sharing credentials. Nobody can sign in to that hidden account. The preview session expires when the tab is closed.
 
 ---
 
@@ -348,7 +347,8 @@ IT-0002,Dell Monitor,Dell,U2724DE,,Monitor,Remote,available,,,620,,
 - **category**, **location**, and **assigned_to** are created automatically if they don't exist
 - **status** must be one of: `available`, `deployed`, `maintenance`, `retired` (defaults to `available`)
 - **purchase_date** and **warranty_expiry** accept `YYYY-MM-DD`, `MM/DD/YYYY`, or `DD/MM/YYYY`
-- Rows with an existing `asset_tag` are **updated**, not duplicated
+- Rows with an existing `asset_tag` are **updated**, not duplicated. Only columns that are in the file are changed, and an empty cell leaves the value as it is
+- Costs like `1200.50` and `1,200.50` are accepted. Rows with an unreadable date, cost or status are reported and skipped
 - **Custom field columns** — any column header that isn't a standard field is treated as a custom field label; the field definition is created automatically if it doesn't exist yet, and values are upserted per asset
 
 ---
@@ -422,6 +422,8 @@ tether/
 │   ├── test_dashboard.py
 │   ├── test_depreciation.py     # calculate_depreciation unit + API + report
 │   ├── test_employees.py
+│   ├── test_frontend.py         # Checks the inline handlers and API calls in the JavaScript
+│   ├── test_install_files.py    # docker-compose.yml and .env.example know every setting
 │   ├── test_licences.py         # Software licences + seat assignments
 │   ├── test_locations.py
 │   ├── test_password_reset.py
@@ -447,7 +449,7 @@ tether/
 
 Interactive API docs are available at `http://localhost:8000/docs` when the server is running.
 
-All endpoints under `/api/*` (except `/api/auth/login` and `/api/assets/{id}/qr`) require a Bearer token obtained from `POST /api/auth/login`.
+All endpoints under `/api/*` (except `/api/auth/login` and the public pages) require a Bearer token obtained from `POST /api/auth/login`.
 
 ---
 
@@ -513,7 +515,7 @@ You can switch Tether from SQLite to MariaDB (or vice versa) at any time. The da
 ```bash
 # Docker — MariaDB
 docker exec tether-db sh -c \
-  "mysqldump -u tether -p\$MARIADB_PASSWORD tether" \
+  "mariadb-dump -u tether -p\$MARIADB_PASSWORD tether" \
   > tether-$(date +%Y%m%d).sql
 
 # Docker — SQLite (if using SQLite fallback)
@@ -529,7 +531,7 @@ cp data/tether.db backups/tether-$(date +%Y%m%d).db
 ```bash
 # Docker — MariaDB
 docker exec -i tether-db sh -c \
-  "mysql -u tether -p\$MARIADB_PASSWORD tether" \
+  "mariadb -u tether -p\$MARIADB_PASSWORD tether" \
   < tether-20240101.sql
 
 # Docker — SQLite

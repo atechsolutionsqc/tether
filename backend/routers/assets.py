@@ -1,4 +1,5 @@
-import base64, csv, io, math, os, uuid
+import csv, io, math, os, uuid
+from html import escape
 from datetime import datetime
 from typing import List, Optional
 import qrcode
@@ -12,13 +13,19 @@ from sqlalchemy import or_, desc, literal, union_all, text as sa_text
 
 import audit
 from db.database import get_db
-from billing import is_saas, usage_status
-from models.models import MspBilling
-from models.models import Asset, AssetNote, AssetCheckinToken, AssetPhoto, AssetMaintenance, Category, Location, Employee, CheckoutLog, Tenant, TenantDomain, AuditLog
+import csv_import
+from asset_rules import cancel_return_links, check_refs, set_state
+from billing import check_can_add
+from db.cleanup import UPLOADS_DIR as _UPLOADS_DIR, before_asset_delete, remove_photo_files
+from models.models import Asset, AssetNote, AssetCheckinToken, AssetPhoto, AssetMaintenance, Category, Location, Employee, CheckoutLog, AuditLog, CustomFieldDef, CustomFieldValue
 from schemas.schemas import AssetIn, AssetOut, CheckoutIn, HistoryOut
-from security import get_current_user, CurrentUser, get_tenant_id, resolve_tenant_slug
+from security import get_current_user, CurrentUser, get_tenant_id
+from downloads import attachment
 
 router = APIRouter()
+
+_VALID_STATUSES = csv_import.VALID_STATUSES
+_MAX_CSV_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
 def calculate_depreciation(asset) -> dict | None:
@@ -94,6 +101,15 @@ def _to_out(a: Asset) -> dict:
     }
 
 
+SORTABLE_COLUMNS = {
+    "asset_tag": Asset.asset_tag, "name": Asset.name, "serial": Asset.serial,
+    "model": Asset.model, "manufacturer": Asset.manufacturer, "status": Asset.status,
+    "purchase_date": Asset.purchase_date, "purchase_cost": Asset.purchase_cost,
+    "warranty_expiry": Asset.warranty_expiry, "created_at": Asset.created_at,
+    "updated_at": Asset.updated_at,
+}
+
+
 @router.get("")
 def list_assets(q: Optional[str] = None, status: Optional[str] = None,
                 category_id: Optional[int] = None, location_id: Optional[int] = None,
@@ -118,7 +134,7 @@ def list_assets(q: Optional[str] = None, status: Optional[str] = None,
         query = query.join(Employee, Asset.assigned_to_id == Employee.id).filter(
             Employee.department == department
         )
-    col = getattr(Asset, sort, Asset.asset_tag)
+    col = SORTABLE_COLUMNS.get(sort, Asset.asset_tag)
     query = query.order_by(col.desc() if order == "desc" else col.asc())
     total = query.count()
     items = [_to_out(a) for a in query.offset((page - 1) * limit).limit(limit).all()]
@@ -131,7 +147,6 @@ def export_csv(db: Session = Depends(get_db),
                cu: CurrentUser = Depends(get_current_user),
                tenant_id: Optional[int] = Depends(get_tenant_id)):
     cu.require("assets.export")
-    from models.models import CustomFieldDef, CustomFieldValue
 
     # Gather all field defs for this tenant so we can add dynamic columns
     cf_defs = []
@@ -178,102 +193,6 @@ def export_csv(db: Session = Depends(get_db),
                              headers={"Content-Disposition": "attachment; filename=assets.csv"})
 
 
-def _parse_csv_rows(content: str, tenant_id: int, db):
-    """
-    Parse CSV content and return (creates, updates, errors, cf_new_defs).
-    Does NOT commit anything — pure analysis.
-    """
-    from models.models import CustomFieldDef
-    reader = csv.DictReader(io.StringIO(content))
-
-    _KNOWN_COLS = {
-        "asset_tag","name","serial","model","manufacturer","status",
-        "category","location","assigned_to","purchase_date",
-        "purchase_cost","warranty_expiry","notes",
-    }
-
-    def parse_date(v):
-        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y"):
-            try: return datetime.strptime((v or "").strip(), fmt).strftime("%Y-%m-%d")
-            except ValueError: pass
-        return None
-
-    def parse_cost(v):
-        try: return float(str(v).replace(",","").replace("$","").strip())
-        except: return None
-
-    # Custom field columns
-    cf_cols = []
-    new_cf_defs = []
-    if reader.fieldnames:
-        for col in reader.fieldnames:
-            if col and col not in _KNOWN_COLS:
-                cf_cols.append(col)
-                fd = db.query(CustomFieldDef).filter(
-                    CustomFieldDef.tenant_id == tenant_id,
-                    CustomFieldDef.label == col,
-                ).first()
-                if not fd:
-                    new_cf_defs.append(col)
-
-    creates, updates, errors = [], [], []
-
-    for i, row in enumerate(reader, start=2):
-        tag = (row.get("asset_tag") or "").strip()
-        if not tag:
-            errors.append({"row": i, "error": "missing asset_tag"})
-            continue
-
-        status = (row.get("status") or "available").strip() or "available"
-        if status not in _VALID_STATUSES:
-            errors.append({"row": i, "asset_tag": tag, "error": f"invalid status '{status}'"})
-
-        record = {
-            "asset_tag":     tag,
-            "name":          (row.get("name") or tag).strip(),
-            "serial":        (row.get("serial") or "").strip(),
-            "model":         (row.get("model") or "").strip(),
-            "manufacturer":  (row.get("manufacturer") or "").strip(),
-            "status":        status,
-            "notes":         (row.get("notes") or "").strip(),
-            "category":      (row.get("category") or "").strip(),
-            "location":      (row.get("location") or "").strip(),
-            "assigned_to":   (row.get("assigned_to") or "").strip(),
-            "purchase_date": parse_date(row.get("purchase_date")),
-            "purchase_cost": parse_cost(row.get("purchase_cost")),
-            "warranty_expiry": parse_date(row.get("warranty_expiry")),
-        }
-        for col in cf_cols:
-            record[f"cf:{col}"] = (row.get(col) or "").strip()
-
-        existing = db.query(Asset).filter(
-            Asset.tenant_id == tenant_id, Asset.asset_tag == tag
-        ).first()
-
-        if existing:
-            # Build a diff: which fields would change
-            changes = []
-            simple_map = {
-                "name": existing.name, "serial": existing.serial,
-                "model": existing.model, "manufacturer": existing.manufacturer,
-                "status": existing.status, "notes": existing.notes,
-            }
-            for field, cur_val in simple_map.items():
-                new_val = record[field]
-                if new_val and new_val != (cur_val or ""):
-                    changes.append({"field": field, "from": cur_val or "", "to": new_val})
-            updates.append({"row": i, "asset_tag": tag, "name": record["name"],
-                            "changes": changes, "change_count": len(changes)})
-        else:
-            creates.append({"row": i, "asset_tag": tag, "name": record["name"],
-                            "category": record["category"], "status": record["status"]})
-
-    return creates, updates, errors, new_cf_defs
-
-
-_VALID_STATUSES = {"available", "deployed", "maintenance", "retired"}
-
-
 @router.post("/import/csv/preview")
 async def preview_csv_import(
     file: UploadFile = File(...),
@@ -286,8 +205,23 @@ async def preview_csv_import(
     if tenant_id is None:
         raise HTTPException(400, "Specify a tenant to import into")
 
-    content = (await file.read()).decode("utf-8-sig")
-    creates, updates, errors, new_cf_defs = _parse_csv_rows(content, tenant_id, db)
+    rows, errors, extra = csv_import.read(await _read_csv(file), tenant_id, db)
+    known = {d.label for d in db.query(CustomFieldDef).filter(CustomFieldDef.tenant_id == tenant_id)}
+    custom_now = _custom_values(db, tenant_id) if extra else {}
+
+    creates, updates = [], []
+    for row in rows:
+        a = row["existing"]
+        if a:
+            changed = csv_import.changes(row, custom_now.get(a.id, {}))
+            updates.append({"row": row["row"], "asset_tag": a.asset_tag, "name": a.name,
+                            "changes": changed, "change_count": len(changed)})
+        else:
+            v = row["values"]
+            creates.append({"row": row["row"], "asset_tag": row["asset_tag"],
+                            "name": v.get("name", row["asset_tag"]), "category": v.get("category", ""),
+                            "status": v.get("status", "available")})
+    new_cf_defs = [c for c in extra if c not in known]
 
     return {
         "creates":      creates,
@@ -304,6 +238,24 @@ async def preview_csv_import(
     }
 
 
+def _custom_values(db: Session, tenant_id: int) -> dict:
+    """{asset_id: {label: value}} for one client."""
+    out: dict = {}
+    q = (db.query(CustomFieldValue.asset_id, CustomFieldDef.label, CustomFieldValue.value)
+         .join(CustomFieldDef, CustomFieldValue.field_def_id == CustomFieldDef.id)
+         .filter(CustomFieldDef.tenant_id == tenant_id))
+    for asset_id, label, value in q:
+        out.setdefault(asset_id, {})[label] = value or ""
+    return out
+
+
+async def _read_csv(file: UploadFile) -> bytes:
+    raw = await file.read(_MAX_CSV_BYTES + 1)
+    if len(raw) > _MAX_CSV_BYTES:
+        raise HTTPException(400, "File too large. Maximum size is 10 MB.")
+    return raw
+
+
 @router.post("/import/csv")
 async def import_csv(file: UploadFile = File(...),
                      request: Request = None,
@@ -313,107 +265,52 @@ async def import_csv(file: UploadFile = File(...),
     cu.require("assets.import")
     if tenant_id is None:
         raise HTTPException(400, "Specify a tenant to import into")
-    # ── Tier limit check (SaaS only) ──
-    if is_saas():
-        billing = db.query(MspBilling).first()
-        tier_key = billing.tier if billing else "trial"
-        total = db.query(Asset).count()
-        us = usage_status(total, tier_key)
-        if us["status"] == "exceeded":
-            raise HTTPException(402, f"Asset limit reached for your {tier_key.title()} plan. Please upgrade.")
-    from models.models import CustomFieldDef, CustomFieldValue
+    rows, bad, extra = csv_import.read(await _read_csv(file), tenant_id, db)
+    errors = [f"Row {e['row']}: {e['error']}" for e in bad]
+    check_can_add(db, sum(1 for r in rows if not r["existing"]))
+    created, updated = 0, 0
 
-    content = (await file.read()).decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(content))
-    created, updated, errors = 0, 0, []
-
-    _KNOWN_COLS = {
-        "asset_tag","name","serial","model","manufacturer","status",
-        "category","location","assigned_to","purchase_date",
-        "purchase_cost","warranty_expiry","notes",
-    }
-
-    # Build label→def mapping for unknown columns, creating defs when missing
-    cf_col_map: dict = {}   # csv_header → CustomFieldDef
-    if reader.fieldnames:
-        for col in reader.fieldnames:
-            if col and col not in _KNOWN_COLS:
-                fd = db.query(CustomFieldDef).filter(
-                    CustomFieldDef.tenant_id == tenant_id,
-                    CustomFieldDef.label == col,
-                ).first()
-                if not fd:
-                    fd = CustomFieldDef(tenant_id=tenant_id, label=col, field_type="text")
-                    db.add(fd)
-                    db.flush()
-                cf_col_map[col] = fd
+    defs = {d.label: d for d in db.query(CustomFieldDef).filter(CustomFieldDef.tenant_id == tenant_id)}
+    for col in extra:
+        if col not in defs:
+            defs[col] = CustomFieldDef(tenant_id=tenant_id, label=col, field_type="text")
+            db.add(defs[col])
+    db.flush()
 
     def _get_or_create(model, name):
-        if not name: return None
         obj = db.query(model).filter(model.tenant_id == tenant_id, model.name == name).first()
         if not obj:
             obj = model(tenant_id=tenant_id, name=name)
             db.add(obj); db.flush()
-        return obj
+        return obj.id
 
-    for i, row in enumerate(reader, start=2):
-        tag = (row.get("asset_tag") or "").strip()
-        if not tag: errors.append(f"Row {i}: missing asset_tag"); continue
-        cat = _get_or_create(Category, (row.get("category") or "").strip())
-        loc = _get_or_create(Location, (row.get("location") or "").strip())
-        emp_name = (row.get("assigned_to") or "").strip()
-        emp = None
-        if emp_name:
-            emp = db.query(Employee).filter(Employee.tenant_id == tenant_id,
-                                             Employee.name == emp_name).first()
-            if not emp:
-                emp = Employee(tenant_id=tenant_id, name=emp_name); db.add(emp); db.flush()
-
-        def parse_date(v):
-            for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y"):
-                try: return datetime.strptime((v or "").strip(), fmt).date()
-                except ValueError: pass
-            return None
-
-        def parse_cost(v):
-            try: return float(str(v).replace(",","").replace("$","").strip())
-            except: return None
-
-        fields = dict(name=(row.get("name") or tag).strip(),
-                      serial=(row.get("serial") or "").strip(),
-                      model=(row.get("model") or "").strip(),
-                      manufacturer=(row.get("manufacturer") or "").strip(),
-                      status=(row.get("status") or "available").strip() or "available",
-                      notes=(row.get("notes") or "").strip(),
-                      purchase_date=parse_date(row.get("purchase_date")),
-                      purchase_cost=parse_cost(row.get("purchase_cost")),
-                      warranty_expiry=parse_date(row.get("warranty_expiry")),
-                      category_id=cat.id if cat else None,
-                      location_id=loc.id if loc else None,
-                      assigned_to_id=emp.id if emp else None)
-        existing = db.query(Asset).filter(Asset.tenant_id == tenant_id,
-                                           Asset.asset_tag == tag).first()
-        if existing:
-            for k, v in fields.items(): setattr(existing, k, v)
-            asset_obj = existing
+    for row in rows:
+        values, a = dict(row["values"]), row["existing"]
+        status = values.pop("status", None)
+        person = values.pop("assigned_to", None)
+        for col, model, field in (("category", Category, "category_id"), ("location", Location, "location_id")):
+            if col in values:
+                values[field] = _get_or_create(model, values.pop(col))
+        if a:
+            for k, v in values.items():
+                setattr(a, k, v)
             updated += 1
         else:
-            asset_obj = Asset(tenant_id=tenant_id, asset_tag=tag, **fields)
-            db.add(asset_obj)
-            db.flush()
+            values.setdefault("name", row["asset_tag"])
+            a = Asset(tenant_id=tenant_id, asset_tag=row["asset_tag"], status="available", **values)
+            db.add(a); db.flush()
             created += 1
-
-        # Upsert custom field values for unknown columns
-        for col, fd in cf_col_map.items():
-            val = (row.get(col) or "").strip()
-            cfv = db.query(CustomFieldValue).filter(
-                CustomFieldValue.field_def_id == fd.id,
-                CustomFieldValue.asset_id == asset_obj.id,
-            ).first()
+        if status or person:
+            set_state(db, a, status or a.status,
+                      _get_or_create(Employee, person) if person else a.assigned_to_id, note="CSV import")
+        for label, value in row["custom"].items():
+            fd = defs[label]
+            cfv = db.query(CustomFieldValue).filter(CustomFieldValue.field_def_id == fd.id,
+                                                    CustomFieldValue.asset_id == a.id).first()
             if cfv:
-                cfv.value = val
+                cfv.value = value
             else:
-                db.add(CustomFieldValue(field_def_id=fd.id, asset_id=asset_obj.id, value=val))
+                db.add(CustomFieldValue(field_def_id=fd.id, asset_id=a.id, value=value))
 
     db.commit()
     audit.log(db, "asset.import", actor_id=cu.id, actor_email=cu.email,
@@ -422,9 +319,6 @@ async def import_csv(file: UploadFile = File(...),
               detail=f"Imported {created} created, {updated} updated",
               ip_address=request.client.host if request and request.client else "")
     return {"created": created, "updated": updated, "errors": errors}
-
-
-_VALID_STATUSES = {"available", "deployed", "maintenance", "retired"}
 
 
 class BulkStatusBody(BaseModel):
@@ -455,7 +349,7 @@ def bulk_status(body: BulkStatusBody, request: Request,
         if a is None or (tenant_id is not None and a.tenant_id != tenant_id):
             skipped += 1
             continue
-        a.status = body.status
+        set_state(db, a, body.status, a.assigned_to_id, note="Status changed in bulk")
         updated += 1
     db.commit()
     if updated:
@@ -481,6 +375,9 @@ def bulk_location(body: BulkLocationBody, request: Request,
         if a is None or (tenant_id is not None and a.tenant_id != tenant_id):
             skipped += 1
             continue
+        if a.tenant_id != loc.tenant_id:        # MSP view: assets of several clients can be ticked
+            skipped += 1
+            continue
         a.location_id = body.location_id
         updated += 1
     db.commit()
@@ -498,15 +395,18 @@ def bulk_delete(body: BulkDeleteBody, request: Request,
                 cu: CurrentUser = Depends(get_current_user),
                 tenant_id: Optional[int] = Depends(get_tenant_id)):
     cu.require("assets.delete")
-    deleted, skipped = 0, 0
-    for aid in body.asset_ids:
+    deleted, skipped, files = 0, 0, []
+    for aid in dict.fromkeys(body.asset_ids):
         a = db.query(Asset).get(aid)
         if a is None or (tenant_id is not None and a.tenant_id != tenant_id):
             skipped += 1
             continue
+        files += before_asset_delete(db, [a.id])
         db.delete(a)
+        db.flush()
         deleted += 1
     db.commit()
+    remove_photo_files(files)
     if deleted:
         audit.log(db, "asset.bulk_delete", actor_id=cu.id, actor_email=cu.email,
                   actor_name=cu.name, tenant_id=tenant_id,
@@ -603,7 +503,7 @@ def activity_feed(
     # the bounded set in Python. This is O(limit+offset) not O(N).
     window = offset + limit
 
-    cl_rows = cl_q.order_by(desc(CheckoutLog.timestamp)).limit(window).all()
+    cl_rows = cl_q.order_by(desc(CheckoutLog.timestamp), desc(CheckoutLog.id)).limit(window).all()
     checkout_events = [
         {
             "id":          log_row.id,
@@ -622,7 +522,7 @@ def activity_feed(
 
     audit_events = []
     try:
-        al_rows = al_q.order_by(desc(AuditLog.timestamp)).limit(window).all()
+        al_rows = al_q.order_by(desc(AuditLog.timestamp), desc(AuditLog.id)).limit(window).all()
         audit_events = [
             {
                 "id":          row.id,
@@ -679,15 +579,9 @@ def public_checkin_submit(token: str, db: Session = Depends(get_db)):
     if ct.expires_at < datetime.utcnow():
         raise HTTPException(410, "This check-in link has expired")
     asset = ct.asset
-    prev_name = asset.assigned_to.name if asset.assigned_to else ""
-    asset.assigned_to_id = None
-    asset.status = "available"
     ct.used_at = datetime.utcnow()
-    db.add(CheckoutLog(
-        asset_id=asset.id, employee_id=None,
-        employee_name=prev_name or "", action="checkin",
-        note="Self-service check-in via public link",
-    ))
+    db.flush()      # before set_state, which removes the links that are still unused
+    set_state(db, asset, "available", None, note="Self-service check-in via public link")
     db.commit()
     return {"ok": True, "asset_tag": asset.asset_tag, "asset_name": asset.name}
 
@@ -716,17 +610,14 @@ def create_asset(body: AssetIn, request: Request,
     if db.query(Asset).filter(Asset.tenant_id == tenant_id,
                                Asset.asset_tag == body.asset_tag).first():
         raise HTTPException(400, "Asset tag already exists in this tenant")
-    # ── Tier limit check (SaaS only) ──
-    if is_saas():
-        billing = db.query(MspBilling).first()
-        tier_key = billing.tier if billing else "trial"
-        total = db.query(Asset).count()
-        us = usage_status(total, tier_key)
-        if us["status"] == "exceeded":
-            raise HTTPException(402, f"Asset limit reached for your {tier_key.title()} plan "
-                                     f"({total}/{us['limit']} assets). Please upgrade to add more.")
-    a = Asset(tenant_id=tenant_id, **body.model_dump())
-    db.add(a); db.commit(); db.refresh(a)
+    check_can_add(db, 1)
+    check_refs(db, tenant_id, category_id=body.category_id, location_id=body.location_id,
+               employee_id=body.assigned_to_id)
+    a = Asset(tenant_id=tenant_id, status="available",
+              **body.model_dump(exclude={"status", "assigned_to_id"}))
+    db.add(a); db.flush()
+    set_state(db, a, body.status, body.assigned_to_id)
+    db.commit(); db.refresh(a)
     audit.log(db, "asset.create", actor_id=cu.id, actor_email=cu.email,
               actor_name=cu.name, tenant_id=tenant_id,
               resource="asset", resource_id=a.asset_tag,
@@ -749,10 +640,16 @@ def update_asset(asset_id: int, body: AssetIn, request: Request,
                                   Asset.asset_tag == body.asset_tag,
                                   Asset.id != asset_id).first()
     if dup: raise HTTPException(400, "Asset tag already exists")
-    for k, v in body.model_dump().items(): setattr(a, k, v)
+    sent = body.model_dump(exclude_unset=True)
+    check_refs(db, a.tenant_id, category_id=sent.get("category_id"), location_id=sent.get("location_id"),
+               employee_id=sent.get("assigned_to_id"))
+    status = sent.pop("status", a.status)
+    person = sent.pop("assigned_to_id", a.assigned_to_id)
+    for k, v in sent.items(): setattr(a, k, v)
+    set_state(db, a, status, person)
     db.commit(); db.refresh(a)
     audit.log(db, "asset.update", actor_id=cu.id, actor_email=cu.email,
-              actor_name=cu.name, tenant_id=tenant_id,
+              actor_name=cu.name, tenant_id=a.tenant_id,
               resource="asset", resource_id=a.asset_tag,
               detail=f"Updated {a.name}",
               ip_address=request.client.host if request.client else "")
@@ -770,7 +667,9 @@ def delete_asset(asset_id: int, request: Request,
     a = _q(db, tenant_id).filter(Asset.id == asset_id).first()
     if not a: raise HTTPException(404, "Asset not found")
     tag, name, tid, tenant = a.asset_tag, a.name, a.tenant_id, a.tenant
+    files = before_asset_delete(db, [a.id])
     db.delete(a); db.commit()
+    remove_photo_files(files)
     audit.log(db, "asset.delete", actor_id=cu.id, actor_email=cu.email,
               actor_name=cu.name, tenant_id=tid,
               resource="asset", resource_id=tag,
@@ -790,14 +689,16 @@ def checkout(asset_id: int, body: CheckoutIn, request: Request,
     a = _q(db, tenant_id).filter(Asset.id == asset_id).first()
     if not a: raise HTTPException(404, "Asset not found")
     if a.status == "deployed": raise HTTPException(400, "Asset is already checked out")
-    emp = db.query(Employee).get(body.employee_id) if body.employee_id else None
-    emp_name = emp.name if emp else ""
-    a.assigned_to_id = body.employee_id; a.status = "deployed"
-    db.add(CheckoutLog(asset_id=a.id, employee_id=body.employee_id,
-                       employee_name=emp_name, action="checkout", note=body.note))
+    if a.status != "available":
+        raise HTTPException(400, f"Asset cannot be checked out: its status is {a.status}")
+    if not body.employee_id:
+        raise HTTPException(400, "Choose the person who gets this asset")
+    check_refs(db, a.tenant_id, employee_id=body.employee_id)
+    set_state(db, a, "deployed", body.employee_id, note=body.note)
     db.commit(); db.refresh(a)
+    emp_name = a.assigned_to.name
     audit.log(db, "asset.checkout", actor_id=cu.id, actor_email=cu.email,
-              actor_name=cu.name, tenant_id=tenant_id,
+              actor_name=cu.name, tenant_id=a.tenant_id,
               resource="asset", resource_id=a.asset_tag,
               detail=f"Checked out to {emp_name}",
               ip_address=request.client.host if request.client else "")
@@ -813,11 +714,15 @@ def checkin(asset_id: int, body: CheckoutIn, request: Request,
     a = _q(db, tenant_id).filter(Asset.id == asset_id).first()
     if not a: raise HTTPException(404, "Asset not found")
     prev = a.assigned_to.name if a.assigned_to else ""
-    a.assigned_to_id = None; a.status = "available"
-    db.add(CheckoutLog(asset_id=a.id, employee_name=prev, action="checkin", note=body.note))
+    if a.assigned_to_id:
+        set_state(db, a, "available", None, note=body.note)
+    else:
+        a.status = "available"          # deployed without a person, or back from repair
+        db.add(CheckoutLog(asset_id=a.id, employee_name="", action="checkin", note=body.note))
+        cancel_return_links(db, a.id)
     db.commit(); db.refresh(a)
     audit.log(db, "asset.checkin", actor_id=cu.id, actor_email=cu.email,
-              actor_name=cu.name, tenant_id=tenant_id,
+              actor_name=cu.name, tenant_id=a.tenant_id,
               resource="asset", resource_id=a.asset_tag,
               detail=f"Checked in from {prev}",
               ip_address=request.client.host if request.client else "")
@@ -832,7 +737,7 @@ def history(asset_id: int, db: Session = Depends(get_db),
     a = _q(db, tenant_id).filter(Asset.id == asset_id).first()
     if not a: raise HTTPException(404, "Asset not found")
     return db.query(CheckoutLog).filter(CheckoutLog.asset_id == asset_id)\
-             .order_by(CheckoutLog.timestamp.desc()).all()
+             .order_by(CheckoutLog.timestamp.desc(), CheckoutLog.id.desc()).all()
 
 
 class LabelPrintIn(BaseModel):
@@ -879,8 +784,8 @@ def print_labels(
         labels_html += f"""
         <div class="label">
           <div class="qr">{svg}</div>
-          <div class="tag">{a.asset_tag}</div>
-          <div class="name">{name}</div>
+          <div class="tag">{escape(a.asset_tag)}</div>
+          <div class="name">{escape(name)}</div>
         </div>"""
 
     html = f"""<!DOCTYPE html>
@@ -928,7 +833,7 @@ def print_labels(
 </head>
 <body>
 <div class="toolbar">
-  <button onclick="window.print()">&#128438; Print / Save as PDF</button>
+  <button id="print-btn">&#128438; Print / Save as PDF</button>
   <span>{len(assets)} label(s) · {body.size} size</span>
 </div>
 <div class="grid">{labels_html}</div>
@@ -1047,10 +952,6 @@ def delete_note(
     return {"ok": True}
 
 
-_UPLOADS_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "data", "uploads"
-)
 _ALLOWED_PHOTO_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 _MAX_PHOTO_BYTES = 10 * 1024 * 1024  # 10 MB
 
@@ -1195,6 +1096,7 @@ def create_maintenance(
         due = _date.fromisoformat(body.due_date)
     except ValueError:
         raise HTTPException(400, "Invalid due_date format. Use YYYY-MM-DD.")
+    check_refs(db, asset.tenant_id, employee_id=body.assigned_to_id)
     m = AssetMaintenance(
         asset_id=asset_id,
         tenant_id=asset.tenant_id,
@@ -1249,23 +1151,14 @@ def delete_maintenance(
 
 
 @router.get("/{asset_id}/qr")
-def qr_code(asset_id: int, request: Request, db: Session = Depends(get_db)):
-    slug = resolve_tenant_slug(request)
-    if not slug:
-        raise HTTPException(404, "Asset not found")
-    tenant = (
-        db.query(Tenant).filter(Tenant.slug == slug).first() or
-        db.query(TenantDomain)
-        .filter(TenantDomain.domain == slug, TenantDomain.verified.is_(True))
-        .first()
-    )
-    if not tenant:
-        raise HTTPException(404, "Asset not found")
-    tenant_id = tenant.tenant_id if isinstance(tenant, TenantDomain) else tenant.id
+def qr_code(asset_id: int, db: Session = Depends(get_db),
+            cu: CurrentUser = Depends(get_current_user),
+            tenant_id: Optional[int] = Depends(get_tenant_id)):
+    cu.require("assets.view")
     a = _q(db, tenant_id).filter(Asset.id == asset_id).first()
     if not a:
         raise HTTPException(404, "Asset not found")
     img = qrcode.make(a.asset_tag)
     buf = io.BytesIO(); img.save(buf, format="PNG"); buf.seek(0)
     return StreamingResponse(buf, media_type="image/png",
-                             headers={"Content-Disposition": f'inline; filename="{a.asset_tag}.png"'})
+                             headers=attachment(f"{a.asset_tag}.png", inline=True))

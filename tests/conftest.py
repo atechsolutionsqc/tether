@@ -21,6 +21,8 @@ os.environ.setdefault("TETHER_DATA",        _tmp)
 os.environ.setdefault("EMAIL_PROVIDER",     "none")
 os.environ.setdefault("DEPLOYMENT_MODE",    "selfhosted")
 os.environ.setdefault("SECRET_KEY",         "test-secret-key-not-for-production")
+os.environ.setdefault("ADMIN_EMAIL",        "msp@example.com")
+os.environ.setdefault("ADMIN_PASSWORD",     "test-admin-password")
 os.environ.setdefault("BASE_DOMAIN",        "localhost")
 os.environ.setdefault("APP_URL",            "http://localhost:8000")
 os.environ.setdefault("ALLOW_SIGNUP",       "true")
@@ -49,7 +51,7 @@ def auth(client):
     The admin account is seeded at startup by init_db().
     """
     r = client.post("/api/auth/login",
-                    data={"username": "admin@usetether.ca", "password": "admin"})
+                    data={"username": "msp@example.com", "password": "test-admin-password"})
     assert r.status_code == 200, f"Admin login failed: {r.text}"
     token = r.json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
@@ -88,24 +90,8 @@ def roles(client, auth):
 @pytest.fixture(autouse=True)
 def reset_rate_limiters():
     """Clear in-memory rate limit stores before each test to prevent bleed."""
-    # Reset login attempts
-    try:
-        from routers.auth import _login_attempts
-        _login_attempts.clear()
-    except ImportError:
-        pass
-    # Reset password reset attempts
-    try:
-        from routers.password_reset import _reset_attempts
-        _reset_attempts.clear()
-    except ImportError:
-        pass
-    # Reset signup attempts
-    try:
-        from routers.signup import _signup_attempts
-        _signup_attempts.clear()
-    except ImportError:
-        pass
+    import rate_limit
+    rate_limit._mem_store.clear()
     yield
 
 

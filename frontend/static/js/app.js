@@ -13,6 +13,14 @@ function isMSP()   { return !!State.user?.is_msp_staff; }
 function can(perm) { return isMSP() || (State.user?.permissions || []).includes(perm); }
 
 // ============ API ============
+// Errors are a text, or a list when a field was filled in wrongly.
+function errorText(detail) {
+  if (Array.isArray(detail)) {
+    return detail.map(d => [d.loc?.[d.loc.length - 1], d.msg].filter(Boolean).join(': ')).join('; ');
+  }
+  return detail || '';
+}
+
 async function api(path, opts = {}) {
   const headers = opts.headers || {};
   if (State.token) headers['Authorization'] = `Bearer ${State.token}`;
@@ -30,11 +38,39 @@ async function api(path, opts = {}) {
   if (res.status === 401) { logout(); throw new Error('Session expired'); }
   if (!res.ok) {
     let msg = 'Request failed';
-    try { msg = (await res.json()).detail || msg; } catch (_) {}
+    try { msg = errorText((await res.json()).detail) || msg; } catch (_) {}
     throw new Error(msg);
   }
   const ct = res.headers.get('content-type') || '';
   return ct.includes('application/json') ? res.json() : res;
+}
+
+// Lists arrive in pages of at most 200. This fetches all of them.
+async function apiAll(path) {
+  const out = [];
+  for (let page = 1; ; page++) {
+    const r = await api(`${path}${path.includes('?') ? '&' : '?'}limit=200&page=${page}&offset=${out.length}`);
+    if (Array.isArray(r)) return r;
+    out.push(...r.items);
+    if (!r.items.length || out.length >= r.total) return out;
+  }
+}
+
+// Save a file from the API. Goes through api(), so it uses the sign-in and the client on screen.
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+async function downloadFile(path, name) {
+  try {
+    const res = await api(path);
+    const sent = /filename=([^;]+)/.exec(res.headers.get('content-disposition') || '');
+    saveBlob(await res.blob(), sent ? sent[1].replace(/"/g, '').trim() : name);
+    return true;
+  } catch (e) { toast(e.message, 'err'); return false; }
 }
 
 // ============ AUTH ============
@@ -44,7 +80,7 @@ async function login(email, password) {
   });
   if (!res.ok) {
     let msg = 'Incorrect email or password';
-    try { msg = (await res.json()).detail || msg; } catch (_) {}
+    try { msg = errorText((await res.json()).detail) || msg; } catch (_) {}
     throw new Error(msg);
   }
   const data = await res.json();
@@ -60,6 +96,8 @@ async function login(email, password) {
 function logout() {
   State.token = null; State.user = null;
   localStorage.removeItem('tt_token');
+  closeModal();
+  clearLookups();
   renderLogin();
 }
 
@@ -76,124 +114,128 @@ function toast(msg, type = 'ok') {
 // ============ MODAL ============
 function openModal(html, wide = false) {
   document.getElementById('modal-root').innerHTML =
-    `<div class="modal-overlay" onclick="if(event.target===this)closeModal()">
+    `<div class="modal-overlay">
        <div class="modal${wide ? ' wide' : ''}">${html}</div>
      </div>`;
 }
 function closeModal() { document.getElementById('modal-root').innerHTML = ''; }
 
-// ============ LEGACY INLINE ACTION DISPATCHER ============
-// Existing views render many onclick attributes. Under strict CSP we block
-// inline execution and route click handling through this external script.
-function _splitActionArgs(raw) {
-  const out = [];
-  let cur = '';
-  let quote = null;
-  let depth = 0;
+// ============ INLINE ACTION DISPATCHER ============
+// The views write onclick/onchange/oninput attributes. The content security policy
+// stops the browser from running those, so this script reads and runs them instead.
+// Understood: one or more plain calls of global functions, separated by ";".
+//   onclick="openAssetForm(3)"   onclick="closeModal();pageClients()"
+//   onchange="_assetCbChange(this)"   oninput="portalFilterAssets(this.value)"
+// Arguments: numbers, strings, true/false/null, JSON, event, this, this.value and
+// the name of a global function. Put any text from the server in with js(...).
 
+// A value as an argument inside an on... attribute: onclick="openUsers(${js(name)})"
+function js(value) { return esc(JSON.stringify(value ?? null)); }
+
+function _splitTop(raw, separator) {
+  const out = [];
+  let cur = '', quote = null, depth = 0;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
-    const prev = i > 0 ? raw[i - 1] : '';
-
     if (quote) {
       cur += ch;
-      if (ch === quote && prev !== '\\') quote = null;
+      if (ch === '\\') cur += raw[++i] ?? '';
+      else if (ch === quote) quote = null;
       continue;
     }
-
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === '(') { depth++; cur += ch; continue; }
-    if (ch === ')') { depth = Math.max(0, depth - 1); cur += ch; continue; }
-
-    if (ch === ',' && depth === 0) {
-      out.push(cur.trim());
-      cur = '';
-      continue;
-    }
+    if (ch === separator && depth === 0) { out.push(cur.trim()); cur = ''; continue; }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) depth--;
     cur += ch;
   }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
+  out.push(cur.trim());
+  return out.filter(Boolean);
 }
 
-function _parseActionArg(token) {
-  if (token === 'null') return null;
-  if (token === 'true') return true;
-  if (token === 'false') return false;
-  if (/^-?\d+(\.\d+)?$/.test(token)) return Number(token);
-  if ((token.startsWith('"') && token.endsWith('"')) ||
-      (token.startsWith("'") && token.endsWith("'"))) {
-    return token.slice(1, -1)
-      .replace(/\\'/g, "'")
-      .replace(/\\\"/g, '"')
-      .replace(/\\n/g, '\n')
-      .replace(/\\r/g, '\r')
-      .replace(/\\t/g, '\t')
-      .replace(/\\\\/g, '\\');
-  }
-  // Identifier (e.g. pageTeam, currentBillingInterval)
-  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(token)) {
-    if (token in window) return window[token];
-    return undefined;
-  }
-  throw new Error(`Unsupported action token: ${token}`);
+function _parseActionArg(token, event, el) {
+  if (token === 'event') return event;
+  if (token === 'this') return el;
+  if (token === 'this.value') return el.value;
+  if (token === 'undefined') return undefined;
+  if (token.startsWith("'") && token.endsWith("'")) return token.slice(1, -1).replace(/\\(.)/g, '$1');
+  if (/^[A-Za-z_$][\w$]*$/.test(token) && typeof window[token] === 'function') return window[token];
+  return JSON.parse(token);
 }
 
 function _runInlineAction(code, event, el) {
-  // Keep overlay close behavior used by modal markup.
-  if (code === 'if(event.target===this)closeModal()') {
-    if (event.target === el) closeModal();
-    return;
+  for (const step of _splitTop(code, ';')) {
+    if (step === 'event.stopPropagation()') continue;   // only the nearest element runs anyway
+    const m = step.match(/^([A-Za-z_$][\w$]*)\(([\s\S]*)\)$/);
+    if (!m) throw new Error(`Unsupported action expression: ${step}`);
+    const fn = window[m[1]];
+    if (typeof fn !== 'function') throw new Error(`Action function not found: ${m[1]}`);
+    fn(..._splitTop(m[2], ',').map(arg => _parseActionArg(arg, event, el)));
   }
-
-  const m = code.match(/^([A-Za-z_$][A-Za-z0-9_$]*)\((.*)\)\s*;?$/);
-  if (!m) throw new Error(`Unsupported action expression: ${code}`);
-
-  const fnName = m[1];
-  const argsRaw = m[2].trim();
-  const fn = window[fnName];
-  if (typeof fn !== 'function') throw new Error(`Action function not found: ${fnName}`);
-
-  const args = argsRaw ? _splitActionArgs(argsRaw).map(_parseActionArg) : [];
-  fn.apply(window, args);
 }
 
-document.addEventListener('click', (event) => {
-  const el = event.target.closest('[onclick]');
-  if (!el) return;
-  const code = (el.getAttribute('onclick') || '').trim();
-  if (!code) return;
-
-  event.preventDefault();
-  event.stopPropagation();
-
+function _dispatchInline(event) {
+  const attr = 'on' + event.type;
+  const el = event.target.closest?.(`[${attr}]`);
+  if (!el || el.disabled) return;
+  // Links and buttons with an action must not also follow the link or send a form.
+  // Everything else (checkboxes, file choosers, submit buttons) keeps working normally.
+  if (event.type === 'click' && event.target.closest('a, button') === el) event.preventDefault();
   try {
-    _runInlineAction(code, event, el);
+    _runInlineAction(el.getAttribute(attr) || '', event, el);
   } catch (err) {
-    console.error('Action dispatch error:', err, code);
+    console.error('Action dispatch error:', err, el.getAttribute(attr));
   }
-}, true);
+}
+['click', 'change', 'input'].forEach(type => document.addEventListener(type, _dispatchInline, true));
+
+// A click on the dark area beside a pop-up closes it. Not when the mouse button went down
+// inside the pop-up (selecting text and letting go outside).
+let _pressedOn = null;
+document.addEventListener('mousedown', e => { _pressedOn = e.target; }, true);
+document.addEventListener('click', e => {
+  if (e.target === _pressedOn && e.target.classList?.contains('modal-overlay')) closeModal();
+});
 
 // ============ HELPERS ============
 function esc(s) {
-  return (s ?? '').toString().replace(/[&<>"]/g,
-    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  return (s ?? '').toString().replace(/[&<>"']/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function money(v) {
+function money(v, currency = State.settings.currency) {
   if (v == null) return '—';
-  const sym = { USD: '$', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$', JPY: '¥', INR: '₹' }[State.settings.currency] || '';
+  const sym = { USD: '$', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$', JPY: '¥', INR: '₹' }[currency]
+    || (currency ? currency + ' ' : '');
   return sym + Number(v).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+// Amounts in different currencies next to each other: they cannot be added up.
+function moneyPerCurrency(byCurrency) {
+  const parts = Object.entries(byCurrency || {}).map(([c, v]) => money(v, c));
+  return parts.length ? parts.join(' + ') : '—';
+}
+// The server sends plain dates (2026-12-27) and times in UTC without saying so.
+function parseDate(s) {
+  if (s instanceof Date) return s;
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (day) return new Date(+day[1], day[2] - 1, +day[3]);
+  let t = String(s).replace(' ', 'T');
+  if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(t)) t += 'Z';
+  return new Date(t);
+}
+function daysUntil(s) {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  return Math.round((parseDate(s) - today) / 86400000);
+}
+function fmtDateTime(s) {
+  if (!s) return '—';
+  return parseDate(s).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function fmtDate(s) {
   if (!s) return '—';
-  return new Date(s).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  return parseDate(s).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 function timeAgo(s) {
-  const diff = (new Date() - new Date(s)) / 1000;
+  const diff = (new Date() - parseDate(s)) / 1000;
   if (diff < 60) return 'just now';
   if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
   if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
@@ -221,7 +263,10 @@ function parseHash() {
 window.addEventListener('hashchange', () => {
   if (!State.token) return;
   const { route, param } = parseHash();
+  // navigate() has already drawn this page
+  if (route === State.route && String(param ?? '') === String(State.param ?? '')) return;
   State.route = route; State.param = param;
+  closeModal();
   renderApp();
 });
 
@@ -320,24 +365,30 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 document.addEventListener('keydown', e => {
   if (!State.token) return;
-  // Ignore shortcuts when typing in inputs, textareas, selects, or modals with open inputs
   const tag = (e.target.tagName || '').toLowerCase();
+  const popupOpen = !!document.querySelector('#modal-root .modal-overlay');
+  if (e.key === 'Escape') {
+    // Escape first closes a drop-down list or date picker that is open in the pop-up
+    if (popupOpen && tag !== 'select' && e.target.type !== 'date') closeModal();
+    return;
+  }
+  // Ignore shortcuts while typing, and while a pop-up is open (its contents would be lost)
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable) return;
-  // Ignore if a modal is open and focused
-  if (document.querySelector('#modal-root [role="dialog"], #modal-root .modal-wrap')) return;
+  if (popupOpen) return;
 
-  if (e.key === 'n' && !e.ctrlKey && !e.metaKey) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  if (e.key === 'n') {
+    if (!can('assets.create') || State.settings?.mode !== 'tenant') return;
     e.preventDefault();
-    if (typeof openAssetForm === 'function') openAssetForm();
-  } else if (e.key === '/' && !e.ctrlKey && !e.metaKey) {
+    openAssetForm();
+  } else if (e.key === '/') {
     e.preventDefault();
     const si = document.querySelector('#global-search, .search input, input[type="search"]');
     if (si) { si.focus(); si.select(); }
   } else if (e.key === '?') {
     e.preventDefault();
     _showShortcutHelp();
-  } else if (e.key === 'Escape') {
-    closeModal();
   }
 });
 

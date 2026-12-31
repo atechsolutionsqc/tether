@@ -1,5 +1,4 @@
 import hashlib
-import os
 import secrets
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -9,7 +8,8 @@ from pydantic import BaseModel
 import audit
 from db.database import get_db
 from models.models import InviteToken, User, Role, Tenant
-from security import get_current_user, CurrentUser, hash_password, resolve_tenant_slug, validate_password_strength
+from security import (get_current_user, CurrentUser, hash_password, validate_password_strength,
+                      app_url, normalise_email, find_user_by_email, PREVIEW_EMAIL_PREFIX)
 
 router = APIRouter()
 
@@ -51,6 +51,12 @@ def create_invite(body: InviteCreate, db: Session = Depends(get_db),
     if role.is_msp_role:
         raise HTTPException(400, "Cannot assign an MSP role when inviting into a client tenant")
 
+    body.email = normalise_email(body.email)
+    if "@" not in body.email or body.email.startswith(PREVIEW_EMAIL_PREFIX):
+        raise HTTPException(400, "Enter a valid e-mail address")
+    if find_user_by_email(db, body.email):
+        raise HTTPException(400, "An account with this email already exists")
+
     # invalidate any existing unused invite for this email+tenant
     db.query(InviteToken).filter(
         InviteToken.email == body.email,
@@ -73,7 +79,7 @@ def create_invite(body: InviteCreate, db: Session = Depends(get_db),
               tenant_name=tenant.name, resource="invite",
               resource_id=body.email, detail=f"Invited {body.email} to {tenant.name}")
 
-    invite_url = f"{os.environ.get('APP_URL', 'https://usetether.ca')}/invite/{token}"
+    invite_url = f"{app_url()}/invite/{token}"
 
     # Send invite email (non-blocking — failure doesn't abort the request)
     try:
@@ -124,7 +130,7 @@ def accept_invite(body: AcceptInvite, db: Session = Depends(get_db)):
         raise HTTPException(400, "Invite is invalid or already used")
     if datetime.utcnow() > inv.expires_at:
         raise HTTPException(400, "Invite has expired")
-    if db.query(User).filter(User.email == inv.email).first():
+    if find_user_by_email(db, inv.email):
         raise HTTPException(400, "An account with this email already exists")
 
     try:

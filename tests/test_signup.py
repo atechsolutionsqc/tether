@@ -12,6 +12,8 @@ Covers:
 """
 import time
 
+import pytest
+
 
 def _signup_payload(**overrides):
     uid = int(time.time() * 1000) % 999999
@@ -20,10 +22,23 @@ def _signup_payload(**overrides):
         "email":       f"owner{uid}@testmsp.com",
         "password":    "testpassword123",
         "msp_name":    f"Test MSP {uid}",
-        "agree_terms": True,
     }
     base.update(overrides)
     return base
+
+
+def _reopen():
+    from db.database import SessionLocal
+    from models.models import MspBilling
+    db = SessionLocal()
+    db.query(MspBilling).update({MspBilling.msp_name: ""})
+    db.commit(); db.close()
+
+
+@pytest.fixture(autouse=True)
+def _nobody_signed_up_yet(client):
+    """One installation takes one sign-up. Start every test as a new installation."""
+    _reopen()
 
 
 class TestSignup:
@@ -58,17 +73,13 @@ class TestSignup:
     def test_duplicate_email_rejected(self, client):
         payload = _signup_payload()
         client.post("/api/auth/signup", json=payload)
+        _reopen()
         r = client.post("/api/auth/signup", json=payload)
         assert r.status_code == 400
         assert "already exists" in r.json()["detail"].lower()
 
     def test_short_password_rejected(self, client):
         r = client.post("/api/auth/signup", json=_signup_payload(password="short"))
-        assert r.status_code == 422
-
-    def test_terms_not_agreed_rejected(self, client):
-        r = client.post("/api/auth/signup",
-                        json=_signup_payload(agree_terms=False))
         assert r.status_code == 422
 
     def test_missing_msp_name_rejected(self, client):
@@ -89,3 +100,9 @@ class TestSignup:
         r = client.post("/api/auth/signup",
                         json=_signup_payload(email=f"rlfinal{int(time.time())}@test.com"))
         assert r.status_code == 429
+
+    def test_second_company_cannot_sign_up(self, client):
+        """MSP staff see all clients, so a stranger may never become MSP staff here."""
+        assert client.post("/api/auth/signup", json=_signup_payload()).status_code == 200
+        r = client.post("/api/auth/signup", json=_signup_payload(email="stranger@example.com"))
+        assert r.status_code == 403

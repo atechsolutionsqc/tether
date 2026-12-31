@@ -9,6 +9,7 @@ Mount in main.py only when DEPLOYMENT_MODE=demo:
       from routers import demo as demo_router
       app.include_router(demo_router.router, prefix="/api/admin", tags=["demo"])
 """
+import hmac
 import os
 import hashlib
 from datetime import date, timedelta
@@ -18,8 +19,9 @@ from sqlalchemy.orm import Session
 from db.database import SessionLocal
 from models.models import (
     Asset, Category, Location, Employee, CheckoutLog,
-    AssetRequest, InviteToken, User, Tenant, MspBilling,
+    AssetRequest, User, Tenant,
 )
+from db.cleanup import before_tenant_delete, before_user_delete, remove_photo_files
 from security import hash_password
 
 router  = APIRouter()
@@ -39,7 +41,7 @@ def _demo_password(env_var: str, purpose: str) -> str:
 def _verify(request: Request):
     if not SECRET:
         raise HTTPException(500, "RESET_SECRET is not configured")
-    if request.headers.get("X-Reset-Secret") != SECRET:
+    if not hmac.compare_digest(request.headers.get("X-Reset-Secret", ""), SECRET):
         raise HTTPException(403, "Forbidden")
 
 
@@ -58,7 +60,7 @@ def demo_stats():
 
 
 @router.post("/demo-reset")
-async def demo_reset(request: Request):
+def demo_reset(request: Request):
     """Called by Cloudflare Worker cron every hour."""
     _verify(request)
     db = SessionLocal()
@@ -71,16 +73,20 @@ async def demo_reset(request: Request):
 
 
 def _wipe(db: Session):
-    db.query(CheckoutLog).delete()
-    db.query(AssetRequest).delete()
-    db.query(InviteToken).delete()
-    db.query(Asset).delete()
-    db.query(Employee).delete()
-    db.query(Location).delete()
-    db.query(Category).delete()
-    db.query(User).filter(User.is_msp_staff == False).delete()   # noqa: E712
-    db.query(Tenant).delete()
+    """Remove every client with everything in it; the MSP demo account stays."""
+    files = []
+    for (tid,) in db.query(Tenant.id).all():
+        files += before_tenant_delete(db, tid)
+    db.expire_all()
+    for tenant in db.query(Tenant).all():
+        db.delete(tenant)
+    # Client accounts that lost their client
+    strays = [i for (i,) in db.query(User.id).filter(User.is_msp_staff.is_(False), User.tenant_id.is_(None))]
+    before_user_delete(db, strays)
+    for uid in strays:
+        db.delete(db.query(User).get(uid))
     db.commit()
+    remove_photo_files(files)
 
 
 def _seed(db: Session):
@@ -98,7 +104,7 @@ def _seed(db: Session):
     msp_user = db.query(User).filter(User.is_msp_staff == True).first()   # noqa: E712
     if not msp_user:
         msp_user = User(
-            name="Demo MSP Admin", email="demo-msp@usetether.ca",
+            name="Demo MSP Admin", email="demo-msp@tether.demo",
             password_hash=hash_password(msp_demo_password),
             role_id=msp_admin_role.id, is_msp_staff=True, tenant_id=None,
         )
