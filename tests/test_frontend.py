@@ -65,7 +65,7 @@ def test_navigate_uses_existing_pages():
 def test_api_is_only_called_directly_before_signing_in():
     """fetch() leaves out the sign-in and the chosen client. Only public addresses may use it."""
     for url in re.findall(r"fetch\([`'](/api/[^`'?$]*)", ALL):
-        assert url.startswith(("/api/auth/", "/api/invites/", "/api/public/", "/api/stripe/config",
+        assert url.startswith(("/api/auth/", "/api/invites/", "/api/public/", "/api/setup/", "/api/stripe/config",
                                "/api/assets/public/")), url
 
 

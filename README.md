@@ -59,8 +59,6 @@ The simplest setup — no subdomain DNS needed.
 ```
 DEPLOYMENT_MODE=standalone
 SECRET_KEY=your-long-random-string
-ADMIN_EMAIL=you@yourcompany.com
-ADMIN_PASSWORD=choose-a-strong-password
 DEFAULT_TENANT_NAME=Your Company Name
 DEFAULT_TENANT_SLUG=yourcompany
 ```
@@ -72,7 +70,7 @@ docker compose up -d
 open http://localhost:8000
 ```
 
-Log in with `ADMIN_EMAIL` / `ADMIN_PASSWORD`. You land directly on your company dashboard — no MSP screens.
+Create your admin account on the setup screen (see [First Login](#first-login)) and sign in. You land directly on your company dashboard — no MSP screens.
 
 ---
 
@@ -83,8 +81,6 @@ Log in with `ADMIN_EMAIL` / `ADMIN_PASSWORD`. You land directly on your company 
 DEPLOYMENT_MODE=selfhosted
 SECRET_KEY=your-long-random-string
 BASE_DOMAIN=yourdomain.com
-ADMIN_EMAIL=admin@yourdomain.com
-ADMIN_PASSWORD=choose-a-strong-password
 ```
 
 **Requirements:** Docker + Docker Compose, wildcard DNS (`*.yourdomain.com` → your server)
@@ -95,7 +91,7 @@ docker compose up -d
 open http://localhost:8000
 ```
 
-Log in as the MSP admin, create client tenants, and navigate to each via their subdomain.
+Create the MSP admin account on the setup screen (see [First Login](#first-login)), sign in, create client tenants, and navigate to each via their subdomain.
 
 ---
 
@@ -136,7 +132,7 @@ The app runs database migrations automatically on startup, so no manual SQL step
 # 1. Run the installer (creates a .venv, installs deps, generates .env)
 ./install.sh
 
-# 2. Edit .env — set DEPLOYMENT_MODE, SECRET_KEY, ADMIN_EMAIL, ADMIN_PASSWORD
+# 2. Edit .env — set DEPLOYMENT_MODE
 nano .env
 
 # 3. Start the server
@@ -169,7 +165,9 @@ The app migrates the database on startup — no manual SQL steps needed.
 
 ## First Login
 
-There is no default login. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` before the first start: Tether creates the first administrator from them. Without them, or with the password `admin` or `changeme`, it does not start and says why. They are not used again once that account exists.
+There is no default login. A new installation shows a setup screen: enter your name, e-mail address and a password (at least 8 characters) to create the administrator, then sign in. It works once; after that the app always opens on the sign-in page.
+
+**Do this right after the first start, before the app can be reached from the internet: whoever opens a new installation first becomes its administrator.**
 
 Also set your own `SECRET_KEY`: the example value is refused.
 
@@ -185,21 +183,11 @@ Also set your own `SECRET_KEY`: the example value is refused.
 | `DEPLOYMENT_MODE` | `selfhosted` | `selfhosted` · `standalone` · `saas` · `demo` — see [Deployment Modes](#deployment-modes) |
 | `BASE_DOMAIN` | `localhost` | Root domain for subdomain routing (MSP/SaaS only). Not required in standalone mode. |
 | `APP_URL` | `https://<BASE_DOMAIN>` | Public URL of the app, used in emails and invite links. Set it in standalone mode too. |
-| `ALLOW_SIGNUP` | `false` | Set to `true` to enable public sign-up. Works once per installation: the first sign-up becomes the MSP administrator |
+| `ALLOW_SIGNUP` | `false` | Set to `true` to enable public sign-up. Works once per installation, after the setup screen: the first sign-up becomes a second MSP administrator |
 | `ENFORCE_TOKEN_PFP` | `true` | A password change ends all other sessions |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Address of the reverse proxy, so sign-in limits and the audit log see the real visitor. See [setup.md](setup.md#6-reverse-proxy-https) |
 | `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow webhooks to `http` and private addresses |
 | `TETHER_DATA` | `./data` | Directory for the SQLite database and the asset photos |
-
-### Admin account (first run only)
-
-In `selfhosted`/`saas` mode this creates the MSP admin. In `standalone` mode this creates your company admin.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ADMIN_EMAIL` | *(required)* | Login email for the initial admin account |
-| `ADMIN_PASSWORD` | *(required)* | Password for the initial admin account |
-| `ADMIN_NAME` | `Admin` | Display name for the initial admin account |
 
 ### Company / default tenant (first run only)
 
@@ -382,6 +370,7 @@ tether/
 │   ├── schemas/schemas.py    # Pydantic request/response schemas
 │   └── routers/
 │       ├── auth.py           # Login, /me, change-password
+│       ├── setup.py          # First start: creates the administrator
 │       ├── signup.py         # Public sign-up
 │       ├── password_reset.py # Self-service password reset
 │       ├── assets.py         # CRUD, checkout/checkin, QR, CSV, activity feed
@@ -430,6 +419,7 @@ tether/
 │   ├── test_public.py           # Public endpoints + client portal + standalone
 │   ├── test_reports.py          # Reports endpoints
 │   ├── test_requests.py         # Asset requests + email notifications
+│   ├── test_setup.py            # First administrator of a new installation
 │   ├── test_signup.py
 │   ├── test_standalone.py       # Standalone mode seeding + login
 │   ├── test_stripe.py

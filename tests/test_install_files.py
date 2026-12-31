@@ -42,20 +42,11 @@ def test_env_example_can_be_used_as_it_is():
         assert " " not in value or value[0] in "\"'", name
 
 
-def test_no_default_login():
-    active = dict(re.findall(r"^([A-Z][A-Z0-9_]+)=(.*)$",
-                             (ROOT / ".env.example").read_text(encoding="utf-8"), re.M))
-    assert active["ADMIN_EMAIL"] == "" and active["ADMIN_PASSWORD"] == ""
-
-
-@pytest.mark.parametrize("email, password", [
-    ("", "a-good-password"), ("me@example.com", ""), ("me@example.com", "admin"), ("me@example.com", "changeme")])
-def test_first_start_needs_an_own_login(monkeypatch, email, password):
-    from db.database import _first_admin_login
-    monkeypatch.setenv("ADMIN_EMAIL", email)
-    monkeypatch.setenv("ADMIN_PASSWORD", password)
-    with pytest.raises(RuntimeError, match="ADMIN_EMAIL"):
-        _first_admin_login()
+def test_no_login_in_the_settings():
+    """The first administrator is made on the setup screen, not from .env."""
+    for path in [*(ROOT / "backend").rglob("*.py"), ROOT / ".env.example", ROOT / ".env.demo", ROOT / "docker-compose.yml",
+                 ROOT / "install.sh", ROOT / "README.md", ROOT / "setup.md"]:
+        assert not re.search("ADMIN_(EMAIL|PASSWORD|NAME)", path.read_text(encoding="utf-8")), path
 
 
 def test_example_secret_key_is_refused():

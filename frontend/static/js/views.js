@@ -55,6 +55,53 @@ function renderLogin() {
   };
 }
 
+// ============ FIRST START: CREATE THE ADMINISTRATOR ============
+function renderSetupPage() {
+  document.getElementById('app').innerHTML = `
+    <div class="login-wrap">
+      <div class="login-card">
+        <div class="login-logo"><div class="mark"><span></span></div><b>Tether</b></div>
+        <h1>Welcome to Tether</h1>
+        <p class="sub">Create your admin account to get started.</p>
+        <form id="setup-form">
+          <div class="field"><label>Your name</label>
+            <input name="name" type="text" autocomplete="name" required></div>
+          <div class="field"><label>Email</label>
+            <input name="email" type="email" autocomplete="username" required></div>
+          <div class="field"><label>Password <span style="color:var(--text-faint);font-weight:400">(min 8 chars)</span></label>
+            <input name="password" type="password" minlength="8" autocomplete="new-password" required></div>
+          <div class="field"><label>Confirm password</label>
+            <input name="confirm" type="password" autocomplete="new-password" required></div>
+          <button class="btn btn-primary" style="width:100%;justify-content:center;padding:11px" type="submit">
+            Create admin account
+          </button>
+        </form>
+      </div>
+    </div>`;
+
+  document.getElementById('setup-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    if (f.get('password') !== f.get('confirm')) return toast('Passwords do not match', 'err');
+    const btn = e.target.querySelector('button');
+    btn.disabled = true; btn.textContent = 'Creating account…';
+    try {
+      const r = await fetch('/api/setup/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: f.get('name'), email: f.get('email'), password: f.get('password') }),
+      });
+      // 409: somebody else was first. Both ways the next step is to sign in.
+      if (!r.ok && r.status !== 409) throw new Error(errorText((await r.json().catch(() => ({}))).detail) || 'Setup failed');
+      State.needsSetup = false;
+      window.history.replaceState({}, '', '/');
+      renderLogin();
+      if (r.ok) toast('Admin account created. Please sign in.');
+      else toast('Setup is already complete. Please sign in.', 'err');
+    } catch (err) { toast(err.message, 'err'); btn.disabled = false; btn.textContent = 'Create admin account'; }
+  };
+}
+
 // ============ TOTP CHALLENGE PAGE ============
 function renderTotpChallenge(totpToken) {
   document.getElementById('app').innerHTML = `

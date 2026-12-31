@@ -2,9 +2,8 @@
 test_standalone.py — Standalone deployment mode tests.
 
 Covers:
-  - _seed() creates a client_admin user (not MSP) in standalone mode
-  - _seed() creates no MSP user in standalone mode
-  - The seeded user can log in and receives a non-MSP token
+  - The setup screen creates a client_admin user (not MSP) in standalone mode
+  - That user can log in and receives a non-MSP token
   - /api/settings returns mode:tenant for the standalone user
   - /api/public/branding returns tenant branding at root domain in standalone mode
 """
@@ -27,9 +26,6 @@ def standalone_db(tmp_path_factory):
     env_overrides = {
         "TETHER_DATA":       str(tmp),
         "DEPLOYMENT_MODE":   "standalone",
-        "ADMIN_EMAIL":       "owner@acmecorp.com",
-        "ADMIN_PASSWORD":    "password123",
-        "ADMIN_NAME":        "Alice Owner",
         "DEFAULT_TENANT_SLUG": "acmecorp",
         "DEFAULT_TENANT_NAME": "Acme Corp",
         "DATABASE_URL":      f"sqlite:///{tmp}/standalone.db",
@@ -60,6 +56,9 @@ def standalone_db(tmp_path_factory):
     from main import app
 
     with TestClient(app) as c:
+        r = c.post("/api/setup/complete", json={
+            "name": "Alice Owner", "email": "owner@acmecorp.com", "password": "password123"})
+        assert r.status_code == 201, r.text
         yield c
 
     # Restore env

@@ -11,9 +11,9 @@ POST /api/auth/signup
 
 Rate limited: 5 signups per IP per hour.
 
-In selfhosted mode, signup is disabled by default — the admin account
-is created at first boot via env vars. Set ALLOW_SIGNUP=true to enable
-self-registration on self-hosted installs.
+In selfhosted mode, signup is disabled by default. Set ALLOW_SIGNUP=true to enable
+self-registration on self-hosted installs. The first account of an installation is
+always made on the setup screen (routers/setup.py), so signup waits for that.
 """
 import os
 import logging
@@ -29,6 +29,7 @@ from models.models import User, Tenant, Category, Location, Role, MspBilling
 from security import hash_password, validate_password_strength, create_token, app_url, find_user_by_email
 from billing import is_saas
 from rate_limit import consume
+from routers.setup import needs_setup
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -90,6 +91,9 @@ def signup(body: SignupRequest, request: Request, db: Session = Depends(get_db))
 
     ip = request.client.host if request.client else "unknown"
     _check_signup_rate(ip)
+
+    if needs_setup(db):
+        raise HTTPException(403, "This installation is not set up yet.")
 
     # MSP staff see every client in this database and there is one billing row, so one
     # installation can only belong to one MSP. More staff are added in Settings.

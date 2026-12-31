@@ -43,7 +43,7 @@ from routers import tenants as tenants_router
 from routers import user_mgmt, invites, requests as requests_router
 from routers import billing_router
 from routers import password_reset as pw_reset_router
-from routers import stripe_router, signup as signup_router
+from routers import stripe_router, signup as signup_router, setup as setup_router
 from routers import admin_router
 from routers import reports as reports_router
 from routers import licences as licences_router
@@ -140,6 +140,7 @@ app.include_router(invites.router,          prefix="/api/invites",    tags=["inv
 app.include_router(requests_router.router,  prefix="/api/requests",   tags=["requests"])
 app.include_router(billing_router.router,   prefix="/api/billing",    tags=["billing"])
 app.include_router(pw_reset_router.router,  prefix="/api/auth",       tags=["auth"])
+app.include_router(setup_router.router,     prefix="/api/setup",      tags=["auth"])
 app.include_router(signup_router.router,    prefix="/api/auth",       tags=["auth"])
 app.include_router(stripe_router.router,    prefix="/api/stripe",     tags=["stripe"])
 app.include_router(admin_router.router,     prefix="/api/admin",      tags=["admin"])

@@ -4,6 +4,7 @@ const State = {
   user:     null,
   settings: { name: 'Tether', currency: 'USD', logo_url: '', accent_color: '#d4f034', mode: 'tenant' },
   branding: null,   // public branding from /api/public/branding
+  needsSetup: false, // true while there is no account yet, from /api/setup/status
   demo:     null,   // demo credentials from /api/public/demo (null when not in demo mode)
   route:    'dashboard',
   param:    null,
@@ -283,10 +284,13 @@ async function boot() {
 
 async function fetchBranding() {
   try {
-    [State.branding, State.demo] = await Promise.all([
+    let setup;
+    [State.branding, State.demo, setup] = await Promise.all([
       fetch('/api/public/branding').then(r => r.json()),
       fetch('/api/public/demo').then(r => r.json()).catch(() => ({ enabled: false })),
+      fetch('/api/setup/status').then(r => r.json()),
     ]);
+    State.needsSetup = setup.needs_setup === true;
     applyAccent(State.branding.accent_color);
   } catch (_) {
     State.branding = { name: 'Tether', logo_url: '', accent_color: '#d4f034', is_tenant: false };
@@ -316,6 +320,12 @@ function toggleDarkMode() {
 document.addEventListener('DOMContentLoaded', async () => {
   applyDarkMode();
   await fetchBranding();
+
+  // New installation: nothing else works before the first account exists
+  if (State.needsSetup) {
+    renderSetupPage();
+    return;
+  }
 
   // Consume a preview token from the URL (set by previewAsClient()).
   // Stored only in State — not localStorage — so it expires with the tab.

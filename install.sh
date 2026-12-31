@@ -40,17 +40,6 @@ if [ ! -f "$APP_DIR/.env" ]; then
   SECRET="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_hex(32))')"
   ( umask 077; sed "s/please-change-this-to-a-long-random-string/$SECRET/" "$APP_DIR/.env.example" > "$APP_DIR/.env" )
 fi
-# Read one value from .env, without quotes
-env_value() { sed -n "s/^$1=//p" "$APP_DIR/.env" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"; }
-ADMIN_LOGIN="$(env_value ADMIN_EMAIL)"
-if [ -z "$ADMIN_LOGIN" ] || [ -z "$(env_value ADMIN_PASSWORD)" ]; then
-  if [ -n "${SUDO_USER:-}" ]; then chown "$SUDO_USER" "$APP_DIR/.env"; fi
-  echo
-  echo "==> Almost done. Tether has no default login:"
-  echo "    1. Open $APP_DIR/.env and fill in ADMIN_EMAIL and ADMIN_PASSWORD"
-  echo "    2. Run this installer again"
-  exit 1
-fi
 
 # 4. Optional systemd service
 if [ "${1:-}" == "--service" ]; then
@@ -84,7 +73,8 @@ EOF
   systemctl enable tether
   systemctl restart tether
   echo "==> Service started. Check status with: systemctl status tether"
-  echo "==> Tether is running on http://localhost:$PORT  (sign in as ${ADMIN_LOGIN:-ADMIN_EMAIL from .env}, password: ADMIN_PASSWORD from .env)"
+  echo "==> Tether is running on http://localhost:$PORT"
+  echo "==> Open it now and create the admin account: whoever opens a new installation first becomes the administrator."
   exit 0
 fi
 
@@ -116,8 +106,9 @@ To start Tether:
   export TETHER_DATA="$APP_DIR/data"
   uvicorn main:app --host 0.0.0.0 --port $PORT
 
-Then open http://localhost:$PORT  and sign in as ${ADMIN_LOGIN:-the ADMIN_EMAIL from .env}
-with the ADMIN_PASSWORD from .env.
+Then open http://localhost:$PORT and create the admin account. Do this right away, before
+other people can reach it: whoever opens a new installation first becomes the administrator.
+Check DEPLOYMENT_MODE in .env before the first start.
 
 To install as a system service that starts on boot, run:
   sudo ./install.sh --service

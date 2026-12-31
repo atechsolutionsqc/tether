@@ -85,11 +85,6 @@ DEPLOYMENT_MODE=standalone
 # Security — generate with: python3 -c "import secrets; print(secrets.token_hex(32))"
 SECRET_KEY=replace-with-a-long-random-string
 
-# Your admin login
-ADMIN_EMAIL=you@yourcompany.com
-ADMIN_PASSWORD=choose-a-strong-password
-ADMIN_NAME=Your Name
-
 # Your company details
 DEFAULT_TENANT_NAME=Your Company
 DEFAULT_TENANT_SLUG=yourcompany
@@ -105,7 +100,7 @@ Start everything:
 docker compose up -d
 ```
 
-Open `http://localhost:8000` and log in with your `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
+Open `http://localhost:8000` right away and create your admin account on the setup screen, see [section 11](#11-first-login-and-initial-configuration).
 
 ---
 
@@ -122,11 +117,6 @@ SECRET_KEY=replace-with-a-long-random-string
 BASE_DOMAIN=yourdomain.com
 APP_URL=https://yourdomain.com
 
-# MSP admin login
-ADMIN_EMAIL=admin@yourdomain.com
-ADMIN_PASSWORD=choose-a-strong-password
-ADMIN_NAME=MSP Admin
-
 # Database
 DB_ROOT_PASSWORD=a-strong-root-password
 DB_PASSWORD=a-strong-app-password
@@ -138,7 +128,7 @@ Start:
 docker compose up -d
 ```
 
-Log in at `http://yourdomain.com` (or `http://localhost:8000` during local testing), create your first client tenant, and navigate to it via its subdomain.
+Open `http://yourdomain.com` (or `http://localhost:8000` during local testing) right away, create the MSP admin account on the setup screen (see [section 11](#11-first-login-and-initial-configuration)), sign in, create your first client tenant, and navigate to it via its subdomain.
 
 > **MSP mode requires wildcard DNS.** See [DNS setup](#5-dns-setup) before exposing to the internet.
 
@@ -181,6 +171,8 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
 ### Install as a systemd service (starts on boot)
+
+Run `./install.sh` once and set `DEPLOYMENT_MODE` in `.env` first: this command starts Tether.
 
 ```bash
 sudo ./install.sh --service
@@ -376,20 +368,12 @@ proxy and choose their own address. For the same reason, do not use `*`.
 | `DEPLOYMENT_MODE` | `selfhosted` | `selfhosted` · `standalone` · `saas` · `demo` |
 | `BASE_DOMAIN` | `localhost` | Root domain for subdomain routing. Set to your domain in MSP/SaaS mode. |
 | `APP_URL` | `https://<BASE_DOMAIN>` | Public URL — used in email links and invite URLs. Set it in standalone mode too. |
-| `ALLOW_SIGNUP` | `false` | Set `true` to enable public self-signup. Works once per installation. |
+| `ALLOW_SIGNUP` | `false` | Set `true` to enable public self-signup. Works once per installation, after the setup screen: the first sign-up becomes a second MSP administrator. |
 | `ENFORCE_TOKEN_PFP` | `true` | A password change ends all other sessions |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Address of the reverse proxy, see [Reverse proxy](#6-reverse-proxy-https) |
 | `APP_BIND` / `APP_PORT` | `0.0.0.0` / `8000` | Address and port on the host (Docker only) |
 | `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow webhooks to `http` and private addresses |
 | `TETHER_DATA` | `./data` | Directory for SQLite DB and uploads (bare-metal only) |
-
-### Admin account (first run only)
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ADMIN_EMAIL` | *(required)* | Login email for the initial admin |
-| `ADMIN_PASSWORD` | *(required)* | Password for the initial admin. `admin` and `changeme` are refused |
-| `ADMIN_NAME` | `MSP Admin` | Display name for the initial admin |
 
 ### Default tenant (first run only)
 
@@ -565,20 +549,23 @@ Backups are timestamped and stored under `BACKUP_S3_PREFIX` (default: `backups/`
 
 ## 11. First login and initial configuration
 
-### Default credentials
+### Create the administrator
 
-| Mode | URL | Email | Password |
-|------|-----|-------|----------|
-| `standalone` | `http://localhost:8000` | value of `ADMIN_EMAIL` | value of `ADMIN_PASSWORD` |
-| `selfhosted` / `saas` | `http://localhost:8000` (root domain) | value of `ADMIN_EMAIL` | value of `ADMIN_PASSWORD` |
+There is no default login. Open `http://localhost:8000` after the first start: a new installation shows a setup screen that asks for your name, e-mail address and a password (at least 8 characters; in `saas` mode at least 12, with an uppercase letter, a lowercase letter and a number).
 
-**Change your password immediately** after the first login. Go to **Settings → Change Password**.
+| Mode | The account you create |
+|------|------------------------|
+| `standalone` | administrator of your company |
+| `selfhosted` / `saas` | MSP administrator, who sees all clients |
+| `demo` | no setup screen: the demo has its own accounts |
 
-Also set a proper `SECRET_KEY` in `.env` and restart before exposing the app on a public network. The default key is not secret.
+The setup screen works once. After that the app always opens on the sign-in page.
+
+> **Do this right after the first start, before the app can be reached from the internet.** Whoever opens a new installation first becomes its administrator. With Docker, `APP_BIND=127.0.0.1` in `.env` keeps other machines out until you are done.
 
 ### Initial setup checklist
 
-1. **Change the admin password** — Settings → Change Password
+1. **Create the admin account** — on the setup screen, see above
 2. **Set your company name and logo** — Settings → General
 3. **Configure email** — Settings → Email (needed for invites and password resets)
 4. **Create categories and locations** — Settings → Categories / Settings → Locations
@@ -688,13 +675,12 @@ Common causes:
 |-------|-----|
 | `SECRET_KEY must be set` | Add `SECRET_KEY=...` to `.env` |
 | `DB_PASSWORD must be set` | Add `DB_PASSWORD=...` to `.env` |
-| `ADMIN_EMAIL must be set` | Add `ADMIN_EMAIL=...` to `.env` |
 | `Database unavailable after 10 attempts` | MariaDB container isn't ready — usually resolves on a second `docker compose up -d`. Check MariaDB logs: `docker compose logs db` |
 | `Unknown column '...' in SELECT` | Schema migration failed. Check app logs for the specific column. Ensure the app user has `ALTER TABLE` permission. |
 
 ### App starts but login fails
 
-- Confirm `ADMIN_EMAIL` and `ADMIN_PASSWORD` match what you set before the first run. These are only used to seed the database on the initial startup. If you've already run the app with different values, use the existing credentials or reset the password directly in the database.
+- Use the account you created on the setup screen. If the password is lost and e-mail is not set up, reset it directly in the database.
 - Confirm the JWT `SECRET_KEY` hasn't changed since you last logged in — changing it invalidates all existing tokens.
 
 ### MSP: client subdomain not working

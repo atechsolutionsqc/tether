@@ -21,8 +21,6 @@ os.environ.setdefault("TETHER_DATA",        _tmp)
 os.environ.setdefault("EMAIL_PROVIDER",     "none")
 os.environ.setdefault("DEPLOYMENT_MODE",    "selfhosted")
 os.environ.setdefault("SECRET_KEY",         "test-secret-key-not-for-production")
-os.environ.setdefault("ADMIN_EMAIL",        "msp@example.com")
-os.environ.setdefault("ADMIN_PASSWORD",     "test-admin-password")
 os.environ.setdefault("BASE_DOMAIN",        "localhost")
 os.environ.setdefault("APP_URL",            "http://localhost:8000")
 os.environ.setdefault("ALLOW_SIGNUP",       "true")
@@ -41,6 +39,9 @@ from main import app  # noqa: E402 — must come after env setup
 def client():
     """One TestClient for the whole session — database is shared across tests."""
     with TestClient(app) as c:
+        r = c.post("/api/setup/complete", json={
+            "name": "MSP Admin", "email": "msp@example.com", "password": "test-admin-password"})
+        assert r.status_code == 201, r.text
         yield c
 
 
@@ -48,7 +49,7 @@ def client():
 def auth(client):
     """
     MSP admin Bearer token header.
-    The admin account is seeded at startup by init_db().
+    The admin account is created by the client fixture, as on the setup screen.
     """
     r = client.post("/api/auth/login",
                     data={"username": "msp@example.com", "password": "test-admin-password"})

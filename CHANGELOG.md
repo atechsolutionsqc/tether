@@ -13,14 +13,14 @@ Result of a full review of the code. No manual database step: older databases ar
 
 #### Please check after the update
 - **QR code image** — `GET /api/assets/{id}/qr` needs a signed-in user now.
-- **Public sign-up works once** per installation: the first sign-up becomes the MSP administrator.
+- **Public sign-up works once** per installation, after the setup screen: the first sign-up becomes a second MSP administrator.
 - **Webhooks** only go to public `https` addresses, unless `WEBHOOK_ALLOW_PRIVATE=true`.
 - **A password change ends all other sessions** (`ENFORCE_TOKEN_PFP=true` is the default).
 - **Behind a reverse proxy**, set `FORWARDED_ALLOW_IPS` (see setup.md), otherwise sign-in limits count all visitors as one.
 - `docker-compose.yml` passes every optional setting on (e-mail, `APP_URL`, backup, alerts, Stripe). Settings that were in `.env` without effect start working. `DATABASE_URL` is still not passed on: compose uses its own MariaDB.
 - `BASE_DOMAIN` defaults to `localhost`, and `APP_URL` to `https://<BASE_DOMAIN>`.
 
-- **No default login**: a new installation needs your own `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env`. Existing accounts do not change.
+- **No default login**: a new installation shows a setup screen, and the first visitor creates the administrator there. Do that right after the first start, before the app can be reached from the internet. It works once, and never on an installation that has accounts: those do not change. `ADMIN_EMAIL`, `ADMIN_PASSWORD` and `ADMIN_NAME` are not used any more and can be removed from `.env`.
 - **`SECRET_KEY`**: Tether does not start with the public example value. Setting a new key signs everybody out once.
 - **`EMAIL_FROM`** has no default: set it to an address on your own domain if you use e-mail.
 
@@ -50,7 +50,7 @@ Result of a full review of the code. No manual database step: older databases ar
 - Client portal shows only the user's own assets. QR codes work in standalone mode and at the MSP root.
 - Invite links, the client set-up wizard, saved views, label printing, the age report export, the depreciation report and the demo reset.
 - E-mail addresses are compared without regard to capitals.
-- `install.sh`: SQLite unless `DB_HOST` is set, values with spaces, the right sign-in name, and data owned by the service user.
+- `install.sh`: SQLite unless `DB_HOST` is set, values with spaces, and data owned by the service user.
 
 #### Removed
 - The old billing page (`pageBilling`/`selectTier`), replaced by the Stripe page.

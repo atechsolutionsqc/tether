@@ -240,28 +240,6 @@ def init_db():
             "Set RATE_LIMIT_REDIS_URL in your .env to fix this.", worker_count
         )
 
-    # Warn loudly if the default admin password is still in use outside demo mode
-    deployment_mode = os.environ.get("DEPLOYMENT_MODE", "selfhosted")
-    admin_pass = os.environ.get("ADMIN_PASSWORD", "")
-    if admin_pass == "admin" and deployment_mode != "demo":
-        log.warning(
-            "⚠️  SECURITY: Default admin password 'admin' is still in use. "
-            "Set ADMIN_PASSWORD in your .env to a strong password immediately."
-        )
-
-
-def _first_admin_login() -> tuple:
-    """Sign-in for the first administrator. There is no default: everybody would know it."""
-    email    = os.environ.get("ADMIN_EMAIL", "").strip()
-    password = os.environ.get("ADMIN_PASSWORD", "")
-    demo     = os.environ.get("DEPLOYMENT_MODE", "selfhosted") == "demo"
-    if "@" not in email or not password or (password.lower() in ("admin", "changeme") and not demo):
-        raise RuntimeError(
-            "Set ADMIN_EMAIL to your own e-mail address and ADMIN_PASSWORD to a password "
-            "you choose (not 'admin' or 'changeme') in .env, then start Tether again."
-        )
-    return email, password
-
 
 def _seed(db):
     from models.models import Permission, Role, RolePermission, User, Tenant, Category, Location, MspBilling
@@ -311,37 +289,17 @@ def _seed(db):
         for lname in ["Head Office", "Warehouse", "Remote"]:
             db.add(Location(tenant_id=t.id, name=lname))
 
-    # 4. Admin user — MSP admin in normal modes; client_admin in standalone
-    admin_name  = os.environ.get("ADMIN_NAME", "Admin" if standalone else "MSP Admin")
-
-    if standalone:
-        # Seed a client_admin for the default tenant if none exists yet
-        default_tenant = db.query(Tenant).first()
-        if default_tenant and not db.query(User).filter(
-            User.tenant_id == default_tenant.id,
-            User.is_msp_staff == False,  # noqa: E712
-        ).first():
-            admin_email, admin_pass = _first_admin_login()
-            db.add(User(
-                tenant_id=default_tenant.id,
-                role_id=role_map["client_admin"].id,
-                name=admin_name,
-                email=admin_email,
-                password_hash=hash_password(admin_pass),
-                is_msp_staff=False,
-            ))
-    else:
-        # MSP / SaaS / demo: seed MSP admin
-        if not db.query(User).filter(User.is_msp_staff == True).first():  # noqa: E712
-            admin_email, admin_pass = _first_admin_login()
-            db.add(User(
-                tenant_id=None,
-                role_id=role_map["msp_admin"].id,
-                name=admin_name,
-                email=admin_email,
-                password_hash=hash_password(admin_pass),
-                is_msp_staff=True,
-            ))
+    # 4. Demo administrator. Everywhere else the first visitor makes the account (routers/setup.py)
+    if deployment_mode == "demo" and not db.query(User).filter(User.is_msp_staff == True).first():  # noqa: E712
+        from routers.demo import _demo_password
+        db.add(User(
+            tenant_id=None,
+            role_id=role_map["msp_admin"].id,
+            name="Demo MSP Admin",
+            email="demo-msp@tether.demo",
+            password_hash=hash_password(_demo_password("DEMO_MSP_PASSWORD", "msp")),
+            is_msp_staff=True,
+        ))
 
     # 5. Billing row (one per installation; skipped in standalone)
     if not standalone:
