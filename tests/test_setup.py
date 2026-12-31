@@ -92,12 +92,26 @@ def test_old_env_settings_are_ignored(tmp_path):
     assert out["state"] == [[], True]
 
 
-def test_sign_up_waits_for_the_setup(tmp_path):
-    out = run(tmp_path, "selfhosted", """
-body = {"name": "A", "email": "a@example.com", "password": "Own-pass-123", "msp_name": "A Inc"}
-out["codes"] = [c.post("/api/auth/signup", json=body).status_code, setup(), c.post("/api/auth/signup", json=body).status_code]
+def test_nobody_can_sign_up(tmp_path):
+    """An old .env can still have ALLOW_SIGNUP. Administrators add people in Settings."""
+    out = run(tmp_path, "saas", """
+body = {"name": "A", "email": "a@example.com", "password": "Own-pass-1234", "msp_name": "A Inc"}
+out["before"] = c.post("/api/auth/signup", json=body).status_code
+setup()
+out["after"] = c.post("/api/auth/signup", json=body).status_code
+out["users"] = len(users())
 """, ALLOW_SIGNUP="true")
-    assert out["codes"] == [403, 201, 200]
+    assert out["before"] >= 400 and out["after"] >= 400 and out["users"] == 1
+
+
+def test_trial_starts_and_billing_mail_goes_to_the_administrator(tmp_path):
+    out = run(tmp_path, "saas", """
+setup()
+token = c.post("/api/auth/login", data={"username": OWNER["email"], "password": OWNER["password"]}).json()["access_token"]
+out["billing"] = c.get("/api/billing/status", headers={"Authorization": "Bearer " + token}).json()
+""")
+    assert out["billing"]["tier"] == "trial" and out["billing"]["trial_days_left"] >= 29
+    assert out["billing"]["billing_email"] == "owner@example.com"
 
 
 def test_demo_has_its_own_accounts(tmp_path):

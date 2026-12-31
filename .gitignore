@@ -17,8 +17,9 @@ ENV/
 
 # Environment / secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!.env.demo
 
 # Testing
 .pytest_cache/
@@ -28,9 +29,10 @@ htmlcov/
 coverage.xml
 
 # Database / data files
-backend/data/*.db
-backend/data/*.sqlite
+/data/
+/backend/data/
 *.db
+*.db-*
 *.sqlite
 
 # macOS

@@ -1,0 +1,15 @@
+# Local data and secrets must never end up in the image
+.git
+.github
+.claude
+.env
+.env.*
+data
+backend/data
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/__pycache__
+.venv
+venv
+tests

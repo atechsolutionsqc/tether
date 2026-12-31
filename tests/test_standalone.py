@@ -33,7 +33,6 @@ def standalone_db(tmp_path_factory):
         "EMAIL_PROVIDER":    "none",
         "BASE_DOMAIN":       "localhost",
         "APP_URL":           "http://localhost:8000",
-        "ALLOW_SIGNUP":      "false",
         "STRIPE_SECRET_KEY": "",
         "BACKUP_ENABLED":    "false",
     }

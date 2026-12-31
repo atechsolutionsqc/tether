@@ -183,7 +183,6 @@ Also set your own `SECRET_KEY`: the example value is refused.
 | `DEPLOYMENT_MODE` | `selfhosted` | `selfhosted` · `standalone` · `saas` · `demo` — see [Deployment Modes](#deployment-modes) |
 | `BASE_DOMAIN` | `localhost` | Root domain for subdomain routing (MSP/SaaS only). Not required in standalone mode. |
 | `APP_URL` | `https://<BASE_DOMAIN>` | Public URL of the app, used in emails and invite links. Set it in standalone mode too. |
-| `ALLOW_SIGNUP` | `false` | Set to `true` to enable public sign-up. Works once per installation, after the setup screen: the first sign-up becomes a second MSP administrator |
 | `ENFORCE_TOKEN_PFP` | `true` | A password change ends all other sessions |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Address of the reverse proxy, so sign-in limits and the audit log see the real visitor. See [setup.md](setup.md#6-reverse-proxy-https) |
 | `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow webhooks to `http` and private addresses |
@@ -371,7 +370,6 @@ tether/
 │   └── routers/
 │       ├── auth.py           # Login, /me, change-password
 │       ├── setup.py          # First start: creates the administrator
-│       ├── signup.py         # Public sign-up
 │       ├── password_reset.py # Self-service password reset
 │       ├── assets.py         # CRUD, checkout/checkin, QR, CSV, activity feed
 │       ├── categories.py     # Asset categories
@@ -420,7 +418,6 @@ tether/
 │   ├── test_reports.py          # Reports endpoints
 │   ├── test_requests.py         # Asset requests + email notifications
 │   ├── test_setup.py            # First administrator of a new installation
-│   ├── test_signup.py
 │   ├── test_standalone.py       # Standalone mode seeding + login
 │   ├── test_stripe.py
 │   ├── test_tenants.py

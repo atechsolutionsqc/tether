@@ -60,7 +60,6 @@ services:
       # Optional settings. A name without a value is taken from .env, and left out when it
       # is not there, so the defaults in the app apply. Explained in .env.example.
       - APP_URL
-      - ALLOW_SIGNUP
       - ENFORCE_TOKEN_PFP
       - FORWARDED_ALLOW_IPS
       - LOG_FORMAT

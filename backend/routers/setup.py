@@ -14,7 +14,7 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
 from db.database import get_db
-from models.models import Role, Tenant, User
+from models.models import MspBilling, Role, Tenant, User
 from rate_limit import consume
 from security import hash_password, normalise_email, validate_password_strength
 
@@ -69,5 +69,7 @@ def setup_complete(body: SetupIn, request: Request, db: Session = Depends(get_db
         password_hash=hash_password(body.password),
         is_msp_staff=not standalone,
     ))
+    # Payment confirmations go to this address (there is no billing row in standalone mode)
+    db.query(MspBilling).update({MspBilling.billing_email: normalise_email(body.email)}, synchronize_session=False)
     db.commit()
     return {"ok": True}

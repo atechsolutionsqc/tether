@@ -341,12 +341,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const path = window.location.pathname;
 
-  // Signup page
-  if (path === '/signup') {
-    renderSignupPage();
-    return;
-  }
-
   // Check if this is a password reset URL
   if (path.startsWith('/reset-password/')) {
     renderPasswordResetPage(path.split('/reset-password/')[1]);

@@ -368,7 +368,6 @@ proxy and choose their own address. For the same reason, do not use `*`.
 | `DEPLOYMENT_MODE` | `selfhosted` | `selfhosted` · `standalone` · `saas` · `demo` |
 | `BASE_DOMAIN` | `localhost` | Root domain for subdomain routing. Set to your domain in MSP/SaaS mode. |
 | `APP_URL` | `https://<BASE_DOMAIN>` | Public URL — used in email links and invite URLs. Set it in standalone mode too. |
-| `ALLOW_SIGNUP` | `false` | Set `true` to enable public self-signup. Works once per installation, after the setup screen: the first sign-up becomes a second MSP administrator. |
 | `ENFORCE_TOKEN_PFP` | `true` | A password change ends all other sessions |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Address of the reverse proxy, see [Reverse proxy](#6-reverse-proxy-https) |
 | `APP_BIND` / `APP_PORT` | `0.0.0.0` / `8000` | Address and port on the host (Docker only) |

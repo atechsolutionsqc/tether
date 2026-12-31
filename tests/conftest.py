@@ -23,7 +23,6 @@ os.environ.setdefault("DEPLOYMENT_MODE",    "selfhosted")
 os.environ.setdefault("SECRET_KEY",         "test-secret-key-not-for-production")
 os.environ.setdefault("BASE_DOMAIN",        "localhost")
 os.environ.setdefault("APP_URL",            "http://localhost:8000")
-os.environ.setdefault("ALLOW_SIGNUP",       "true")
 os.environ.setdefault("STRIPE_SECRET_KEY",  "")   # disabled in tests
 
 # Add backend to path
