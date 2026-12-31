@@ -6,6 +6,7 @@ mode and the database are read when the app is loaded.
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -135,3 +136,14 @@ db.commit(); db.close()
 out["again"] = [needs_setup(), setup()]
 """)
     assert out["again"] == [False, 409]
+
+
+def test_early_database_without_the_billing_columns_is_updated(tmp_path):
+    db = sqlite3.connect(tmp_path / "setup.db")
+    db.execute("CREATE TABLE msp_billing (id INTEGER PRIMARY KEY, tier VARCHAR(32), trial_ends_at DATETIME, "
+               "billing_email VARCHAR(320), notes VARCHAR(1000), updated_at DATETIME)")
+    db.execute("INSERT INTO msp_billing (id, tier) VALUES (1, 'selfhosted')")
+    db.commit()
+    db.close()
+    out = run(tmp_path, "selfhosted", 'out["codes"] = [setup(), login("owner@example.com", OWNER["password"])]')
+    assert out["codes"] == [201, 200]

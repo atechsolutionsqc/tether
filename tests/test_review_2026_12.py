@@ -317,7 +317,7 @@ class TestSettings:
         assert not s["webhook_url"] and not s["webhook_secret"]
 
     def test_internal_webhook_refused(self, client, other):
-        for url in ("http://example.com/", "file:///etc/passwd", "https://127.0.0.1/", "https://10.10.0.1/x", "https://[::1]/"):
+        for url in ("http://example.com/", "file:///etc/passwd", "https://127.0.0.1/", "https://10.0.0.1/x", "https://[::1]/"):
             assert client.put("/api/settings", json={"webhook_url": url}, headers=other["h"]).status_code == 400
         import webhook_service
         with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
@@ -419,7 +419,7 @@ class TestUpgrade:
         from db.database import _run_migrations
         e = create_engine(f"sqlite:///{tmp_path}/old.db")
         with e.connect() as c:
-            for t in ("tenants", "assets"):
+            for t in ("tenants", "assets", "msp_billing"):
                 c.execute(text(f"CREATE TABLE {t} (id INTEGER PRIMARY KEY)"))
             c.execute(text("CREATE TABLE invite_tokens (id INTEGER PRIMARY KEY, token VARCHAR(100) NOT NULL UNIQUE, tenant_id INT, "
                            "role_id INT, email VARCHAR(320), name VARCHAR(120), used BOOLEAN, created_at DATETIME, expires_at DATETIME)"))

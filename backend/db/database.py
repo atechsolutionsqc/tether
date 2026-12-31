@@ -130,6 +130,12 @@ def _run_migrations(conn):
     log = logging.getLogger(__name__)
 
     migrations = [
+        # Early databases — Stripe and company columns on the billing row
+        ("msp_billing", "billing_interval",       "VARCHAR(32) DEFAULT 'monthly'"),
+        ("msp_billing", "msp_name",               "VARCHAR(120) DEFAULT ''"),
+        ("msp_billing", "stripe_customer_id",     "VARCHAR(255)"),
+        ("msp_billing", "stripe_subscription_id", "VARCHAR(255)"),
+        ("msp_billing", "stripe_price_id",        "VARCHAR(255)"),
         # 0.0.8 — email branding columns on tenants
         ("tenants", "email_from_name",    "VARCHAR(120)"),
         ("tenants", "email_from_address", "VARCHAR(320)"),
